@@ -1,0 +1,112 @@
+# biliup-live 自动化投稿编排服务示例配置
+# 请复制为 configs/app.toml 后按实际环境修改；configs/app.toml 默认已被 .gitignore 忽略。
+
+[app]
+# bililive-go 录播输出根目录（容器部署建议与 bililive-go 保持同一挂载点，如 /srv/bililive）
+recordings_root = "/srv/bililive"
+# SQLite 状态库路径（相对路径基于本配置文件所在目录解析）
+db_path = "../data/biliup_live.db"
+# 日志目录（按天轮转）
+log_dir = "../logs"
+# 上游版本兼容清单路径
+compatibility_path = "compatibility.toml"
+# 守护模式轮询扫描间隔（秒）
+scan_interval_seconds = 300
+# 文件静默窗口（秒）：文件最后修改时间须早于当前时间至少该秒数才允许处理
+file_stable_seconds = 180
+# 外部可执行文件名称或绝对路径
+biliup_bin = "biliup"
+ffmpeg_bin = "ffmpeg"
+
+[bililive]
+# bililive-go 只读 HTTP 接口地址（留空则禁用接口联动，仅依赖文件静默窗口）
+base_url = "http://127.0.0.1:8080"
+# HTTP 请求超时秒数
+timeout_seconds = 10.0
+# 当 bililive-go 容器内路径前缀与本服务 recordings_root 不同时填写（例如 "/srv/bililive"）
+path_prefix_from = ""
+# bililive-go 接口不可达时是否默认拒绝上传并告警（推荐 true，避免误传正在录制或后处理的文件）
+fail_closed_on_unreachable = true
+
+[upload]
+# 全局默认 B 站账号凭证文件（可按房间覆写）
+default_cookie = "/data/cookies/main_account.json"
+# 全局默认封面图路径（留空则不传 --cover，使用 B 站自动截帧；可按房间覆写）
+default_cover = ""
+# 默认分区 ID（65 = 网络游戏）
+default_tid = 65
+# 默认稿件类型（1 = 自制，2 = 转载）
+default_copyright = 2
+# 默认标签列表（最多 12 个）
+default_tags = ["直播回放"]
+# 默认转载来源（可按房间覆写，支持 {platform}、{alias}、{display_name} 占位符）
+default_source = "{platform}直播"
+# 默认简介模板（支持 {platform}、{alias}、{display_name}、{date} 占位符）
+default_desc = "{display_name}的直播回放"
+# 新开稿件默认标题模板（{date} 取首个分 P 的录制日期 YYMMDD）
+default_title_template = "{display_name}的直播回放_{date}"
+# 单个稿件最大分 P 上限（B 站硬上限 200，建议保留安全余量设 195）
+max_parts_per_video = 195
+# 最小文件体积阈值（MB，低于该值的断流碎片自动跳过）
+min_file_size_mb = 5.0
+# 最大文件体积阈值（GiB，超过该值的超大单文件记录告警并跳过，留待人工处理）
+max_file_size_gib = 16.0
+# 候选上传线路（按顺序降级；避开历史上证书故障的 bldsa；填写 ["auto"] 则交回 biliup 自选）
+lines = ["bda2", "tx", "cntx", "alia"]
+# 单视频上传并发分片数
+limit = 3
+# 提交通道（留空由 biliup 默认选择，可选 "app" / "web" / "b-cut-android"）
+# submit = "app"
+# 相邻两个成功上传文件之间的间隔等待（秒），降低账号限流概率
+file_interval_seconds = 180
+# 遇到账号限流（code: 601）时在同一线路上的退避梯度（分钟）
+rate_limit_backoff_minutes = [5, 10, 20, 40]
+# 连续多少个文件因限流失败后触发熔断中止本轮
+rate_limit_abort_streak = 3
+# 单文件确认上传成功后是否删除视频本体（严禁触碰 danmaku/ 弹幕目录）
+delete_after_upload = true
+
+[season]
+# 检查待入合集稿件审核状态的最小间隔（秒）
+check_interval_seconds = 300
+# 按合集名自动解析小节时默认匹配的小节名称
+default_section_title = "正片"
+# 默认合集排序模式："tail"（追尾，不重排）或 "top"（新稿置顶）
+default_sort_mode = "tail"
+
+# ==============================================================================
+# 白名单房间列表：仅显式登记的「平台 + 别名」会被扫描与投稿，其余目录一律忽略
+# ==============================================================================
+
+[[rooms]]
+platform = "抖音"
+alias = "主播A"
+display_name = "主播A"
+tags = ["主播A", "直播回放", "游戏实况"]
+season_id = 100001
+section_id = 200001
+sort_mode = "tail"
+
+# [[rooms]]
+# platform = "抖音"
+# alias = "主播B（直播间原名）"
+# display_name = "主播B"
+# tags = ["主播B", "直播回放"]
+# season_name = "主播B直播回放"
+# # 新稿过审入合集后自动置顶
+# sort_mode = "top"
+
+# [[rooms]]
+# platform = "抖音"
+# alias = "私密存档主播"
+# display_name = "私密存档主播"
+# title_template = "{display_name}的直播回放"
+# # 仅自己可见（私密稿件不会自动入合集）
+# is_only_self = true
+
+# [[rooms]]
+# platform = "抖音"
+# alias = "独立账号主播"
+# display_name = "独立账号主播"
+# # 独立账号凭证覆写
+# cookie = "/data/cookies/alt_account.json"

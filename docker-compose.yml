@@ -1,0 +1,32 @@
+services:
+  biliup-live:
+    image: "${BILIUP_LIVE_IMAGE:-voeid/biliup-live:latest}"
+    # 若需在宿主机本地自行构建，可取消下方注释并执行 docker compose build
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    #   args:
+    #     INSTALL_BILIUP: "${INSTALL_BILIUP:-true}"
+    #     BILIUP_VERSION: "${BILIUP_VERSION:-1.5.1}"
+    container_name: biliup-live
+    restart: unless-stopped
+    # 群晖 NAS 请通过 `id <用户名>` 查看实际 UID/GID 后在 .env 中设置 PUID/PGID，避免与 bililive-go 权限冲突
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      # 与 bililive-go 保持相同挂载点（默认 /srv/bililive），仅删已确认上传的视频本体，绝不触碰 danmaku/
+      - "${BILILIVE_RECORDINGS_DIR:-/volume1/bililive}:/srv/bililive"
+      # 配置文件目录（请提前将 configs/app.example.toml 复制并修改为 configs/app.toml）
+      - "./configs:/app/configs:ro"
+      # SQLite 状态库持久化目录
+      - "./data:/app/data"
+      # 按天轮转日志目录
+      - "./logs:/app/logs"
+      # B 站账号凭证目录（只读挂载）
+      - "./cookies:/data/cookies:ro"
+      # 可选：挂载本地自编译的 Linux 版 biliup 可执行文件（同时构建时设 INSTALL_BILIUP=false）
+      # - "./bin/biliup:/usr/local/bin/biliup:ro"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["daemon", "--config", "/app/configs/app.toml"]

@@ -1,0 +1,164 @@
+name: CI & Docker Hub Build
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: "是否推送多架构镜像到 Docker Hub"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-validate:
+    name: 测试、代码检查与容器冒烟验证
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.7"
+          enable-cache: true
+
+      - name: 安装 Python 3.12 与依赖
+        run: |
+          uv python install 3.12
+          uv sync --frozen --python 3.12
+
+      - name: 安装 FFmpeg（用于转封装实测）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: 运行静态检查与全量测试
+        run: |
+          uv run ruff check .
+          uv run pytest -v
+
+      - name: 校验 Docker Compose 配置
+        run: docker compose config -q
+
+      - name: 初始化 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建本机校验镜像（linux/amd64）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: voeid/biliup-live:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 容器内 CLI 与 doctor 冒烟测试
+        run: |
+          docker run --rm voeid/biliup-live:ci --help
+          docker run --rm voeid/biliup-live:ci version
+          docker run --rm --entrypoint sh voeid/biliup-live:ci -c "biliup --version && ffmpeg -version | head -n 1"
+
+          TMP_DIR="$(mktemp -d)"
+          mkdir -p "${TMP_DIR}/rec/抖音/主播A/videos" "${TMP_DIR}/data" "${TMP_DIR}/logs" "${TMP_DIR}/cookies"
+          echo '{"cookie_info":{"cookies":[]}}' > "${TMP_DIR}/cookies/main.json"
+          cat > "${TMP_DIR}/app.toml" <<'EOF'
+          [app]
+          recordings_root = "/srv/bililive"
+          db_path = "/app/data/biliup_live.db"
+          log_dir = "/app/logs"
+          compatibility_path = "/app/configs/compatibility.toml"
+
+          [bililive]
+          base_url = ""
+
+          [upload]
+          default_cookie = "/data/cookies/main.json"
+
+          [[rooms]]
+          platform = "抖音"
+          alias = "主播A"
+          EOF
+
+          docker run --rm \
+            -v "${TMP_DIR}/rec:/srv/bililive" \
+            -v "${TMP_DIR}/data:/app/data" \
+            -v "${TMP_DIR}/logs:/app/logs" \
+            -v "${TMP_DIR}/cookies:/data/cookies:ro" \
+            -v "${TMP_DIR}/app.toml:/app/configs/app.toml:ro" \
+            voeid/biliup-live:ci doctor --config /app/configs/app.toml
+
+          rm -rf "${TMP_DIR}"
+
+  publish-docker:
+    name: 构建并推送双架构镜像至 Docker Hub
+    needs: test-and-validate
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.push_image)
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME || 'voeid' }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: 检查 Docker Hub 访问令牌配置
+        id: check_secret
+        run: |
+          if [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "has_token=false" >> "${GITHUB_OUTPUT}"
+            echo "::warning::未配置仓库密钥 DOCKERHUB_TOKEN，已跳过推送步骤；请在 GitHub 仓库 Settings -> Secrets -> Actions 中添加后重新运行。"
+          else
+            echo "has_token=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: 检出代码
+        if: steps.check_secret.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+
+      - name: 启用 QEMU 多架构模拟
+        if: steps.check_secret.outputs.has_token == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: 初始化 Docker Buildx
+        if: steps.check_secret.outputs.has_token == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 Docker Hub
+        if: steps.check_secret.outputs.has_token == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 生成镜像标签与元数据
+        if: steps.check_secret.outputs.has_token == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKERHUB_USERNAME }}/biliup-live
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: 构建并推送 linux/amd64 与 linux/arm64 镜像
+        if: steps.check_secret.outputs.has_token == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

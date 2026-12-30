@@ -1,0 +1,17 @@
+.git/
+.venv/
+.trellis/
+.agents/
+.claude/
+.codex/
+.pi/
+.pytest_cache/
+.ruff_cache/
+tests/
+data/
+logs/
+cookies/
+configs/app.toml
+__pycache__/
+*.pyc
+.DS_Store

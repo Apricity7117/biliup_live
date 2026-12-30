@@ -1,0 +1,28 @@
+# 上游组件兼容版本清单
+# 本服务严格遵循零源码侵入原则，启动自检（doctor）会对照此清单核验上游版本范围。
+
+[bililive_go]
+# 支持 v0.8.0-apricity.1 与 v0.9.0-rc.6-apricity.1 两代基线及 0.8.x / 0.9.x 后续修订
+min_version = "0.8.0-0"
+max_version_exclusive = "0.10.0"
+
+[[bililive_go.tested_baselines]]
+version = "v0.8.0-apricity.1"
+commit = "f52935be"
+note = "群晖 Docker 实机运行基线"
+
+[[bililive_go.tested_baselines]]
+version = "v0.9.0-rc.6-apricity.1"
+commit = "83855d4"
+tag_commit = "8a69a0e"
+note = "源码开发基线（含部分失败重试、fix_p 中间产物与按房间分片上限）"
+
+[biliup]
+# 依赖 Rust 版 biliup 的 --json / --no-interactive / --yes 与 season 子命令契约
+min_version = "1.5.0"
+max_version_exclusive = "2.0.0"
+
+[[biliup.tested_baselines]]
+version = "v1.5.1"
+commit = "a38155df"
+note = "Rust 版 biliup CLI 结构化 JSON 自动化基线"

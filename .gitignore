@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+
+# 本地运行态配置、状态库、凭证、环境变量与日志
+.env
+configs/app.toml
+data/
+logs/
+cookies/
+*.db
+*.db-wal
+*.db-shm
+
+# 本地开发代理与任务记录（含本机路径与现场信息，不推公开仓库）
+.trellis/
+.agents/
+.claude/
+.codex/
+.pi/
+AGENTS.md
+
+# macOS / 编辑器
+.DS_Store
+.vscode/
+.idea/
