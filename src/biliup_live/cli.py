@@ -18,8 +18,8 @@ from biliup_live.config import (
     AppConfig,
     CompatibilityManifest,
     load_compatibility_manifest,
-    load_config,
 )
+from biliup_live.config_store import ConfigStore, load_runtime_config
 from biliup_live.db import StateStore
 from biliup_live.orchestrator import Orchestrator, configure_logging
 from biliup_live.remuxer import FlvRemuxer, RemuxError
@@ -219,12 +219,17 @@ def run_doctor_checks(
     return checks
 
 
-def _load_cfg_or_exit(config_path: Path) -> AppConfig:
+def _load_runtime_or_exit(config_path: Path) -> tuple[AppConfig, StateStore, ConfigStore]:
     try:
-        return load_config(config_path)
+        return load_runtime_config(config_path, allow_empty_rooms=True)
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]加载配置文件失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+def _load_cfg_or_exit(config_path: Path) -> AppConfig:
+    cfg, _, _ = _load_runtime_or_exit(config_path)
+    return cfg
 
 
 @app.command()
@@ -344,6 +349,47 @@ def daemon(
     store = StateStore(cfg.app.db_path)
     orch = Orchestrator(cfg, store)
     orch.run_daemon(alias_filter=alias)
+
+
+@app.command()
+def serve(
+    config: Path = typer.Option(..., "--config", "-c", help="TOML 启动引导配置文件路径"),
+    host: str | None = typer.Option(None, "--host", help="Web 监听地址（默认读取配置或 0.0.0.0）"),
+    port: int | None = typer.Option(None, "--port", help="Web 监听端口（默认读取配置或 8090）"),
+    static_dir: Path | None = typer.Option(
+        None, "--static-dir", help="前端静态构建目录（留空则自动探测）"
+    ),
+    no_daemon: bool = typer.Option(
+        False, "--no-daemon", help="仅提供 Web API，不自动启动后台定时同步循环"
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="输出调试日志"),
+) -> None:
+    """同进程启动一体化 Web 运维台与后台单飞自动投稿守护服务。"""
+    import uvicorn
+
+    from biliup_live.runtime import RuntimeController
+    from biliup_live.web import WebContext, create_app
+
+    cfg, store, cfg_store = _load_runtime_or_exit(config)
+    configure_logging(cfg, verbose=verbose)
+
+    controller = RuntimeController(cfg_store, store)
+    ctx = WebContext(
+        cfg_store,
+        store,
+        controller,
+        static_dir=static_dir,
+        manage_daemon_lifecycle=not no_daemon,
+    )
+    fastapi_app = create_app(ctx)
+    bind_host = host or cfg.web.host
+    bind_port = port or cfg.web.port
+    uvicorn.run(
+        fastapi_app,
+        host=bind_host,
+        port=bind_port,
+        log_level="debug" if verbose else "info",
+    )
 
 
 @state_app.command("list")

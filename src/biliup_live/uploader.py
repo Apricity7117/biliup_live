@@ -1,4 +1,4 @@
-"""单文件抗限流上传、分 P 满额切稿与安全删片编排。"""
+"""单文件与多别名共享合集抗限流上传、线上分 P 核对、满额切稿与安全删片编排。"""
 
 from __future__ import annotations
 
@@ -18,18 +18,28 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class ArchiveCandidateItem:
+    """绑定房间生效配置的单个待投稿候选文件。"""
+
+    room: RoomConfig
+    effective: EffectiveRoomSettings
+    candidate: CandidateVideo
+
+
+@dataclass(frozen=True)
 class PlannedUploadAction:
     """单个候选文件的演练或实际执行结果摘要。"""
 
     platform: str
     alias: str
     file_path: Path
-    action: str  # "create" / "append"
+    action: str  # "create" / "append" / "remux" / "verify"
     needs_remux: bool
     target_bvid: str | None
     planned_title: str | None
     outcome: str  # "dry_run" / "uploaded" / "failed" / "aborted"
     detail: str = ""
+    archive_key: str = ""
 
 
 @dataclass
@@ -47,7 +57,7 @@ class RoomUploadSummary:
 
 
 class UploadCoordinator:
-    """负责单房间按序转封装、建稿/切稿/追加、线路降级、限流退避与安全删片。"""
+    """负责单房间或多别名共享归档组按序转封装、线上分 P 核对、建稿/切稿与安全删片。"""
 
     def __init__(
         self,
@@ -57,12 +67,14 @@ class UploadCoordinator:
         remuxer: FlvRemuxer,
         *,
         sleep_fn: Callable[[float], None] | None = None,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.biliup = biliup_client
         self.remuxer = remuxer
         self._sleep = sleep_fn or time.sleep
+        self._now = now_fn or time.time
         self.rate_limit_streak = 0
 
     def _candidate_lines(self) -> list[str | None]:
@@ -77,19 +89,55 @@ class UploadCoordinator:
         *,
         dry_run: bool = False,
     ) -> RoomUploadSummary:
-        """依次处理房间内已排序的候选视频列表。"""
+        """兼容一期入口：依次处理单个房间内已排序的候选视频列表。"""
         effective = self.config.resolve_room(room)
-        summary = RoomUploadSummary(platform=room.platform, alias=room.alias)
         if not candidates:
-            return summary
+            return RoomUploadSummary(platform=room.platform, alias=room.alias)
+        items = [
+            ArchiveCandidateItem(room=room, effective=effective, candidate=c) for c in candidates
+        ]
+        summaries = self.process_archive_group(effective.archive_key, items, dry_run=dry_run)
+        return summaries[0]
 
-        # 演练模式下用内存变量模拟切稿，不改写 SQLite
-        sim_state = self.store.get_alias_state(room.platform, room.alias)
-        sim_bvid = sim_state.active_bvid if sim_state else None
-        sim_parts = sim_state.part_count if sim_state else 0
+    def process_archive_group(
+        self,
+        archive_key: str,
+        items: list[ArchiveCandidateItem],
+        *,
+        dry_run: bool = False,
+    ) -> list[RoomUploadSummary]:
+        """按录制时间正序处理同一归档键下（单房间或多别名共享合集）的全部候选视频。"""
+        if not items:
+            return []
 
-        total = len(candidates)
-        for idx, candidate in enumerate(candidates):
+        ordered = sorted(
+            items,
+            key=lambda it: (
+                it.candidate.recorded_at.timestamp(),
+                it.candidate.segment_index,
+                it.candidate.path.name,
+            ),
+        )
+        summaries_by_room: dict[tuple[str, str], RoomUploadSummary] = {}
+        for it in ordered:
+            key = (it.room.platform, it.room.alias)
+            if key not in summaries_by_room:
+                summaries_by_room[key] = RoomUploadSummary(
+                    platform=it.room.platform,
+                    alias=it.room.alias,
+                )
+
+        # 演练模式下使用内存变量模拟共享组内分 P 追更与满额切稿，不改写 SQLite
+        sim_target = self.store.get_archive_target(archive_key)
+        sim_bvid = sim_target.active_bvid if sim_target else None
+        sim_parts = sim_target.part_count if sim_target else 0
+
+        total = len(ordered)
+        for idx, item in enumerate(ordered):
+            effective = item.effective
+            candidate = item.candidate
+            summary = summaries_by_room[(item.room.platform, item.room.alias)]
+
             if self.rate_limit_streak >= self.config.upload.rate_limit_abort_streak:
                 summary.aborted_by_rate_limit = True
                 logger.error(
@@ -104,15 +152,16 @@ class UploadCoordinator:
                     title = effective.render_title(candidate.recorded_date_yymmdd)
                     summary.actions.append(
                         PlannedUploadAction(
-                            platform=room.platform,
-                            alias=room.alias,
+                            platform=effective.platform,
+                            alias=effective.alias,
                             file_path=candidate.path,
                             action="create",
                             needs_remux=candidate.needs_remux,
                             target_bvid=None,
                             planned_title=title,
                             outcome="dry_run",
-                            detail=f"预计新开稿件《{title}》",
+                            detail=f"预计新开稿件《{title}》（归档组 {archive_key}）",
+                            archive_key=archive_key,
                         )
                     )
                     sim_bvid = "<NEW_BVID>"
@@ -120,21 +169,30 @@ class UploadCoordinator:
                 else:
                     summary.actions.append(
                         PlannedUploadAction(
-                            platform=room.platform,
-                            alias=room.alias,
+                            platform=effective.platform,
+                            alias=effective.alias,
                             file_path=candidate.path,
                             action="append",
                             needs_remux=candidate.needs_remux,
                             target_bvid=sim_bvid,
                             planned_title=None,
                             outcome="dry_run",
-                            detail=f"预计追加到 {sim_bvid}（当前 {sim_parts} P）",
+                            detail=(
+                                f"预计追加到 {sim_bvid}"
+                                f"（当前 {sim_parts} P，归档组 {archive_key}）"
+                            ),
+                            archive_key=archive_key,
                         )
                     )
                     sim_parts += 1
                 continue
 
-            action = self._process_single_candidate(effective, candidate, summary)
+            action = self._process_single_candidate(
+                archive_key=archive_key,
+                effective=effective,
+                candidate=candidate,
+                summary=summary,
+            )
             summary.actions.append(action)
 
             if self.rate_limit_streak >= self.config.upload.rate_limit_abort_streak:
@@ -151,10 +209,43 @@ class UploadCoordinator:
                     logger.info("等待 %d 秒后处理下一个视频文件", interval)
                     self._sleep(float(interval))
 
-        return summary
+        return list(summaries_by_room.values())
+
+    def _save_archive_progress(
+        self,
+        archive_key: str,
+        effective: EffectiveRoomSettings,
+        active_bvid: str,
+        part_count: int,
+    ) -> None:
+        scope = effective.archive_scope_type
+        self.store.upsert_archive_target(
+            archive_key,
+            active_bvid,
+            part_count,
+            scope_type=scope,
+            platform=effective.platform if scope == "room" else None,
+            alias=effective.alias if scope == "room" else None,
+            season_id=effective.season_id,
+            section_id=effective.section_id,
+            season_name=effective.season_name,
+            section_title=effective.section_title,
+            mark_synced=True,
+        )
+        if scope != "room":
+            # 镜像写入一期 alias_state 以便老查询命令可见，且不污染独立房间 archive_targets 键
+            self.store.sync_legacy_alias_mirror(
+                effective.platform,
+                effective.alias,
+                active_bvid,
+                part_count,
+                mark_synced=True,
+            )
 
     def _process_single_candidate(
         self,
+        *,
+        archive_key: str,
         effective: EffectiveRoomSettings,
         candidate: CandidateVideo,
         summary: RoomUploadSummary,
@@ -197,22 +288,98 @@ class UploadCoordinator:
                     planned_title=None,
                     outcome="failed",
                     detail=str(exc),
+                    archive_key=archive_key,
                 )
 
         upload_size = upload_path.stat().st_size if upload_path.is_file() else candidate.size_bytes
 
-        # 2. 判定是新建稿件还是向活跃稿件追加分 P
-        alias_state = self.store.get_alias_state(effective.platform, effective.alias)
-        active_bvid = alias_state.active_bvid if alias_state else None
-        current_parts = alias_state.part_count if alias_state else 0
+        # 2. 判定新建稿件还是向活跃稿件追加分 P，追加前核对线上实时分 P 数
+        target = self.store.get_archive_target(archive_key)
+        active_bvid = target.active_bvid if target else None
+        current_parts = target.part_count if target else 0
         need_new = (not active_bvid) or (current_parts >= effective.max_parts_per_video)
+
+        if (
+            not need_new
+            and active_bvid
+            and self.config.upload.verify_remote_parts_before_append
+        ):
+            try:
+                remote_status = self.biliup.get_video_status(effective.cookie, active_bvid)
+                remote_parts = max(0, remote_status.videos_count)
+                if remote_parts != current_parts:
+                    logger.info(
+                        "线上分 P 核对校准 %s（归档组 %s）: %d P -> %d P",
+                        active_bvid,
+                        archive_key,
+                        current_parts,
+                        remote_parts,
+                    )
+                    current_parts = remote_parts
+                    self._save_archive_progress(archive_key, effective, active_bvid, current_parts)
+                if current_parts >= effective.max_parts_per_video:
+                    logger.info(
+                        "线上核对活跃稿件 %s 已有 %d P（阈值 %d），自动切开新稿",
+                        active_bvid,
+                        current_parts,
+                        effective.max_parts_per_video,
+                    )
+                    need_new = True
+            except BiliupCommandError as exc:
+                policy = self.config.upload.remote_part_check_fail_policy
+                if policy == "abort":
+                    fail_detail = f"追加前线上分 P 核对失败（安全保留文件不误切）: {exc}"
+                    logger.warning(fail_detail)
+                    summary.failed_count += 1
+                    if exc.kind == "rate_limit":
+                        self.rate_limit_streak += 1
+                    else:
+                        self.rate_limit_streak = 0
+                    self.store.upsert_file_task(
+                        upload_path,
+                        effective.platform,
+                        effective.alias,
+                        upload_size,
+                        "failed",
+                        remuxed_path=str(upload_path) if upload_path != src_path else None,
+                        last_error=fail_detail,
+                        increment_retry=True,
+                    )
+                    if upload_path != src_path:
+                        self.store.upsert_file_task(
+                            src_path,
+                            effective.platform,
+                            effective.alias,
+                            candidate.size_bytes,
+                            "failed",
+                            remuxed_path=str(upload_path),
+                            last_error=fail_detail,
+                            increment_retry=True,
+                        )
+                    return PlannedUploadAction(
+                        platform=effective.platform,
+                        alias=effective.alias,
+                        file_path=upload_path,
+                        action="verify",
+                        needs_remux=candidate.needs_remux,
+                        target_bvid=active_bvid,
+                        planned_title=None,
+                        outcome="failed",
+                        detail=fail_detail,
+                        archive_key=archive_key,
+                    )
+                logger.warning(
+                    "追加前线上分 P 核对失败（策略=use_local，沿用本地 %d P 继续追加）: %s",
+                    current_parts,
+                    exc,
+                )
 
         action_name = "create" if need_new else "append"
         planned_title = (
             effective.render_title(candidate.recorded_date_yymmdd) if need_new else None
         )
 
-        # 标记上传中（以最终待上传路径为任务主键，若来自 FLV 则同时更新源路径记录）
+        # 标记上传中
         self.store.upsert_file_task(
             upload_path,
             effective.platform,
@@ -279,20 +446,15 @@ class UploadCoordinator:
                 planned_title=planned_title,
                 outcome="failed",
                 detail=fail_detail,
+                archive_key=archive_key,
             )
 
-        # 4. 上传成功：刷新房间状态、登记异步合集任务、标记已上传并安全删片
+        # 4. 上传成功：刷新归档锚点状态、登记异步合集任务、标记已上传并安全删片
         assert target_bvid is not None
         self.rate_limit_streak = 0
         summary.uploaded_count += 1
 
-        self.store.upsert_alias_state(
-            effective.platform,
-            effective.alias,
-            target_bvid,
-            new_total_parts,
-            mark_synced=True,
-        )
+        self._save_archive_progress(archive_key, effective, target_bvid, new_total_parts)
 
         if need_new:
             summary.new_archives.append(target_bvid)
@@ -308,8 +470,9 @@ class UploadCoordinator:
                     sort_mode=effective.sort_mode,
                 )
                 logger.info(
-                    "新稿 %s 已加入异步入合集队列（目标小节=%s，排序=%s）",
+                    "新稿 %s 已加入异步入合集队列（归档组=%s，目标小节=%s，排序=%s）",
                     target_bvid,
+                    archive_key,
                     effective.section_id or effective.season_name or effective.season_id,
                     effective.sort_mode,
                 )
@@ -351,6 +514,7 @@ class UploadCoordinator:
             planned_title=planned_title,
             outcome="uploaded",
             detail=f"{target_bvid}（当前 {new_total_parts} P）",
+            archive_key=archive_key,
         )
 
     def _upload_with_resilience(
@@ -371,23 +535,48 @@ class UploadCoordinator:
         last_kind = "other"
         last_error = ""
 
+        has_interaction_flags = (
+            effective.up_selection_reply or effective.up_close_reply or effective.up_close_danmu
+        )
+        if need_new and has_interaction_flags and effective.submit != "app":
+            logger.warning(
+                "房间 %s/%s 开启了互动控制项，但当前提交通道非 app，已自动跳过互动标志参数",
+                effective.platform,
+                effective.alias,
+            )
+
         for idx, line in enumerate(lines):
             label = line or "auto"
             while True:
                 try:
                     if need_new:
                         assert planned_title is not None
+                        dtime_ts = (
+                            int(self._now() + effective.dtime_seconds)
+                            if effective.dtime_seconds is not None
+                            else None
+                        )
                         res = self.biliup.upload_video(
                             effective.cookie,
                             upload_path,
                             title=planned_title,
                             tid=effective.tid,
+                            tid_v2=effective.tid_v2,
                             copyright_type=effective.copyright,
                             tags=effective.tags,
                             source=effective.render_source(),
                             desc=effective.render_desc(candidate.recorded_date_yymmdd),
+                            dynamic=effective.render_dynamic(candidate.recorded_date_yymmdd),
+                            dtime=dtime_ts,
                             cover=effective.cover,
                             is_only_self=effective.is_only_self,
+                            no_reprint=effective.no_reprint,
+                            dolby=effective.dolby,
+                            lossless_music=effective.lossless_music,
+                            charging_pay=effective.charging_pay,
+                            up_selection_reply=effective.up_selection_reply,
+                            up_close_reply=effective.up_close_reply,
+                            up_close_danmu=effective.up_close_danmu,
                             line=line,
                             limit=self.config.upload.limit,
                             submit=effective.submit,

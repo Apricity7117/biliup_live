@@ -215,3 +215,179 @@ def test_command_error_propagates_classification(tmp_path: Path) -> None:
 
     assert exc_info.value.kind == "rate_limit"
     assert exc_info.value.retryable is True
+
+
+def test_v2_cli_methods_and_extended_upload_flags(tmp_path: Path) -> None:
+    """验证分区树、推荐标签、稿件列表、账号状态/刷新与扩展投稿参数契约。"""
+    captured: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> CliResult:
+        captured.append(cmd)
+        if "categories" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "total": 2,
+                            "items": [
+                                {
+                                    "id": 65,
+                                    "name": "网络游戏",
+                                    "desc": "网游",
+                                    "parent_id": 4,
+                                    "parent_name": "游戏",
+                                },
+                                {
+                                    "id": 171,
+                                    "name": "电子竞技",
+                                    "desc": "电竞",
+                                    "parent_id": 4,
+                                    "parent_name": "游戏",
+                                },
+                            ],
+                        },
+                    }
+                ),
+                "",
+            )
+        if "recommend-tags" in cmd:
+            return CliResult(
+                0,
+                json.dumps({"success": True, "data": {"tags": ["游戏", "直播回放", "实况"]}}),
+                "",
+            )
+        if "video" in cmd and "list" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "total": 1,
+                            "total_pages": 1,
+                            "archives": [
+                                {
+                                    "aid": 888,
+                                    "bvid": "BV1LIST001",
+                                    "title": "近期稿件",
+                                    "cover": "https://example.com/c.jpg",
+                                    "state": 0,
+                                    "state_desc": "开放浏览",
+                                    "ctime": 1700000000,
+                                    "ptime": 1700000100,
+                                }
+                            ],
+                        },
+                    }
+                ),
+                "",
+            )
+        if "auth" in cmd and "status" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "logged_in": True,
+                            "status": "valid",
+                            "uid": 123456,
+                            "nickname": "测试UP",
+                            "level": 6,
+                            "online_verified": True,
+                            "expires_at": "2027-06-01T00:00:00Z",
+                            "verify_note": "ok",
+                        },
+                    }
+                ),
+                "",
+            )
+        if "auth" in cmd and "refresh" in cmd:
+            return CliResult(0, json.dumps({"success": True, "data": {"refreshed": True}}), "")
+        if "video" in cmd and "upload" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {"success": True, "data": {"bvid": "BV1EXT001", "aid": 12, "videos_count": 1}}
+                ),
+                "",
+            )
+        raise AssertionError(cmd)
+
+    client = BiliupClient("biliup", runner=fake_runner)
+    cookie = tmp_path / "main.json"
+    video = tmp_path / "demo.mp4"
+
+    cats = client.list_categories(cookie)
+    assert len(cats) == 2 and cats[0].parent_name == "游戏"
+
+    tags = client.recommend_tags(cookie, title="回放测试", tid=65)
+    assert tags == ["游戏", "直播回放", "实况"]
+
+    page = client.list_videos(cookie, status_filter="pubed", from_page=1, max_pages=2)
+    assert page.total == 1 and page.archives[0].bvid == "BV1LIST001"
+    assert "--pubed" in captured[-1]
+
+    auth = client.get_auth_status(cookie, offline=False)
+    assert auth.logged_in is True and auth.uid == 123456 and auth.nickname == "测试UP"
+
+    refreshed = client.refresh_auth(cookie)
+    assert refreshed["refreshed"] is True
+
+    # app 通道透传全部扩展参数（含互动设置）
+    client.upload_video(
+        cookie,
+        video,
+        title="扩展参数测试",
+        tid=65,
+        tid_v2=2001,
+        copyright_type=1,
+        tags=["测试"],
+        source="",
+        desc="desc",
+        dynamic="新动态",
+        dtime=1800020000,
+        no_reprint=True,
+        dolby=True,
+        lossless_music=True,
+        charging_pay=True,
+        up_selection_reply=True,
+        up_close_reply=True,
+        up_close_danmu=True,
+        submit="app",
+    )
+    app_cmd = captured[-1]
+    assert "--tid-v2" in app_cmd and "2001" in app_cmd
+    assert "--dynamic" in app_cmd and "新动态" in app_cmd
+    assert "--dtime" in app_cmd and "1800020000" in app_cmd
+    assert "--no-reprint" in app_cmd
+    assert "--dolby" in app_cmd
+    assert "--hires" in app_cmd
+    assert "--charging-pay" in app_cmd
+    assert "--up-selection-reply" in app_cmd
+    assert "--up-close-reply" in app_cmd
+    assert "--up-close-danmu" in app_cmd
+
+    # web 通道不透传仅 app 生效的互动设置，且转载稿件不传 --no-reprint
+    client.upload_video(
+        cookie,
+        video,
+        title="web通道测试",
+        tid=65,
+        copyright_type=2,
+        tags=["测试"],
+        source="抖音直播",
+        desc="desc",
+        no_reprint=True,
+        up_selection_reply=True,
+        up_close_reply=True,
+        up_close_danmu=True,
+        submit="web",
+    )
+    web_cmd = captured[-1]
+    assert "--no-reprint" not in web_cmd
+    assert "--up-selection-reply" not in web_cmd
+    assert "--up-close-reply" not in web_cmd
+    assert "--up-close-danmu" not in web_cmd

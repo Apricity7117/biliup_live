@@ -140,6 +140,54 @@ class SeasonSectionDetail:
     episodes: tuple[SeasonEpisode, ...]
 
 
+@dataclass(frozen=True)
+class VideoCategory:
+    """B 站投稿分区项（对应 biliup video categories）。"""
+
+    id: int
+    name: str
+    desc: str
+    parent_id: int
+    parent_name: str
+
+
+@dataclass(frozen=True)
+class ArchiveSummary:
+    """账号名下单条投稿摘要（对应 biliup video list）。"""
+
+    aid: int
+    bvid: str
+    title: str
+    cover: str
+    state: int
+    state_desc: str
+    ctime: int
+    ptime: int
+
+
+@dataclass(frozen=True)
+class ArchivePage:
+    """账号投稿分页列表。"""
+
+    total: int
+    total_pages: int
+    archives: tuple[ArchiveSummary, ...]
+
+
+@dataclass(frozen=True)
+class AuthStatus:
+    """脱敏后的 B 站账号登录态信息（对应 biliup auth status）。"""
+
+    logged_in: bool
+    status: str
+    uid: int | None
+    nickname: str
+    level: int | None
+    online_verified: bool
+    expires_at: str | None
+    verify_note: str
+
+
 def parse_json_envelope(stdout: str) -> dict[str, Any] | None:
     """从 biliup --json 输出中提取 JSON 包络对象。
 
@@ -338,6 +386,16 @@ class BiliupClient:
         line: str | None = None,
         limit: int = 3,
         submit: str | None = None,
+        tid_v2: int | None = None,
+        dynamic: str | None = None,
+        dtime: int | None = None,
+        no_reprint: bool = False,
+        dolby: bool = False,
+        lossless_music: bool = False,
+        charging_pay: bool = False,
+        up_selection_reply: bool = False,
+        up_close_reply: bool = False,
+        up_close_danmu: bool = False,
     ) -> UploadResult:
         """上传单个视频文件并创建新稿件。"""
         args = [
@@ -363,10 +421,31 @@ class BiliupClient:
             "--limit",
             str(limit),
         ]
+        if tid_v2 is not None:
+            args.extend(["--tid-v2", str(tid_v2)])
+        if dynamic:
+            args.extend(["--dynamic", dynamic])
+        if dtime is not None:
+            args.extend(["--dtime", str(dtime)])
         if cover is not None:
             args.extend(["--cover", str(cover)])
         if is_only_self:
             args.extend(["--is-only-self", "1"])
+        if no_reprint and copyright_type == 1:
+            args.extend(["--no-reprint", "1"])
+        if dolby:
+            args.extend(["--dolby", "1"])
+        if lossless_music:
+            args.extend(["--hires", "1"])
+        if charging_pay:
+            args.extend(["--charging-pay", "1"])
+        if submit == "app":
+            if up_selection_reply:
+                args.append("--up-selection-reply")
+            if up_close_reply:
+                args.append("--up-close-reply")
+            if up_close_danmu:
+                args.append("--up-close-danmu")
         if line and line != "auto":
             args.extend(["--line", line])
         if submit:
@@ -585,5 +664,141 @@ class BiliupClient:
         ]
         if season_id is not None:
             args.extend(["--season-id", str(season_id)])
+        data = self._run_json(args)
+        return data if isinstance(data, dict) else {"raw": data}
+
+    def list_categories(self, cookie: Path) -> list[VideoCategory]:
+        """拉取 B 站投稿分区列表（扁平子分区含父级信息）。"""
+        args = ["--json", "--no-interactive", "-u", str(cookie), "video", "categories"]
+        data = self._run_json(args)
+        if not isinstance(data, dict):
+            raise BiliupCommandError(
+                f"video categories 返回异常数据结构: {data!r}",
+                kind="other",
+                exit_code=1,
+            )
+        items: list[VideoCategory] = []
+        for raw in data.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            cat_id = int(raw.get("id") or 0)
+            if cat_id <= 0:
+                continue
+            items.append(
+                VideoCategory(
+                    id=cat_id,
+                    name=str(raw.get("name") or ""),
+                    desc=str(raw.get("desc") or ""),
+                    parent_id=int(raw.get("parent_id") or 0),
+                    parent_name=str(raw.get("parent_name") or ""),
+                )
+            )
+        return items
+
+    def recommend_tags(self, cookie: Path, *, title: str, tid: int) -> list[str]:
+        """根据稿件标题与分区拉取 B 站推荐标签。"""
+        args = [
+            "--json",
+            "--no-interactive",
+            "-u",
+            str(cookie),
+            "video",
+            "recommend-tags",
+            "--title",
+            title,
+            "--tid",
+            str(tid),
+        ]
+        data = self._run_json(args)
+        if not isinstance(data, dict):
+            raise BiliupCommandError(
+                f"video recommend-tags 返回异常数据结构: {data!r}",
+                kind="other",
+                exit_code=1,
+            )
+        raw_tags = data.get("tags") or []
+        if not isinstance(raw_tags, list):
+            return []
+        return [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+
+    def list_videos(
+        self,
+        cookie: Path,
+        *,
+        status_filter: Literal["all", "pubed", "is_pubing", "not_pubed"] = "all",
+        from_page: int = 1,
+        max_pages: int = 2,
+    ) -> ArchivePage:
+        """分页拉取账号近期稿件列表，用于前端接管存量活跃稿件。"""
+        args = ["--json", "--no-interactive", "-u", str(cookie), "video", "list"]
+        if status_filter == "pubed":
+            args.append("--pubed")
+        elif status_filter == "is_pubing":
+            args.append("--is-pubing")
+        elif status_filter == "not_pubed":
+            args.append("--not-pubed")
+        args.extend(["--from-page", str(max(1, from_page)), "--max-pages", str(max(1, max_pages))])
+
+        data = self._run_json(args)
+        if not isinstance(data, dict):
+            raise BiliupCommandError(
+                f"video list 返回异常数据结构: {data!r}",
+                kind="other",
+                exit_code=1,
+            )
+        archives: list[ArchiveSummary] = []
+        for item in data.get("archives") or []:
+            if not isinstance(item, dict):
+                continue
+            bvid = str(item.get("bvid") or "").strip()
+            if not bvid:
+                continue
+            archives.append(
+                ArchiveSummary(
+                    aid=int(item.get("aid") or 0),
+                    bvid=bvid,
+                    title=str(item.get("title") or ""),
+                    cover=str(item.get("cover") or ""),
+                    state=int(item.get("state") if item.get("state") is not None else -1),
+                    state_desc=str(item.get("state_desc") or ""),
+                    ctime=int(item.get("ctime") or 0),
+                    ptime=int(item.get("ptime") or 0),
+                )
+            )
+        return ArchivePage(
+            total=int(data.get("total") or len(archives)),
+            total_pages=int(data.get("total_pages") or 1),
+            archives=tuple(archives),
+        )
+
+    def get_auth_status(self, cookie: Path, *, offline: bool = False) -> AuthStatus:
+        """查询指定账号凭证的脱敏登录态信息（绝不泄露密钥字段）。"""
+        args = ["--json", "--no-interactive", "-u", str(cookie), "auth", "status"]
+        if offline:
+            args.append("--offline")
+        data = self._run_json(args)
+        if not isinstance(data, dict):
+            raise BiliupCommandError(
+                f"auth status 返回异常数据结构: {data!r}",
+                kind="other",
+                exit_code=1,
+            )
+        uid_raw = data.get("uid")
+        level_raw = data.get("level")
+        expires_raw = data.get("expires_at")
+        return AuthStatus(
+            logged_in=bool(data.get("logged_in", False)),
+            status=str(data.get("status") or "invalid"),
+            uid=int(uid_raw) if isinstance(uid_raw, int) else None,
+            nickname=str(data.get("nickname") or ""),
+            level=int(level_raw) if isinstance(level_raw, int) else None,
+            online_verified=bool(data.get("online_verified", False)),
+            expires_at=str(expires_raw) if expires_raw else None,
+            verify_note=str(data.get("verify_note") or ""),
+        )
+
+    def refresh_auth(self, cookie: Path) -> dict[str, Any]:
+        """调用 biliup 原地刷新指定凭证文件的登录态。"""
+        args = ["--json", "--no-interactive", "--yes", "-u", str(cookie), "auth", "refresh"]
         data = self._run_json(args)
         return data if isinstance(data, dict) else {"raw": data}

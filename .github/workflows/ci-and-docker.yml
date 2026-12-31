@@ -19,11 +19,27 @@ concurrency:
 
 jobs:
   test-and-validate:
-    name: 测试、代码检查与容器冒烟验证
+    name: 前后端测试、代码检查与容器冒烟验证
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+
+      - name: 安装 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装前端依赖并运行类型检查、Lint、单测与生产构建
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run lint
+          npm run test
+          npm run build
 
       - name: 安装 uv
         uses: astral-sh/setup-uv@v5
@@ -41,7 +57,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: 运行静态检查与全量测试
+      - name: 运行后端静态检查与全量测试
         run: |
           uv run ruff check .
           uv run pytest -v
@@ -62,11 +78,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: 容器内 CLI 与 doctor 冒烟测试
+      - name: 容器内 CLI、doctor 与 Web serve 冒烟测试
         run: |
           docker run --rm voeid/biliup-live:ci --help
           docker run --rm voeid/biliup-live:ci version
-          docker run --rm --entrypoint sh voeid/biliup-live:ci -c "biliup --version && ffmpeg -version | head -n 1"
+          docker run --rm --entrypoint sh voeid/biliup-live:ci -c "biliup --version && ffmpeg -version | head -n 1 && ! command -v node"
 
           TMP_DIR="$(mktemp -d)"
           mkdir -p "${TMP_DIR}/rec/抖音/主播A/videos" "${TMP_DIR}/data" "${TMP_DIR}/logs" "${TMP_DIR}/cookies"
@@ -93,11 +109,29 @@ jobs:
             -v "${TMP_DIR}/rec:/srv/bililive" \
             -v "${TMP_DIR}/data:/app/data" \
             -v "${TMP_DIR}/logs:/app/logs" \
-            -v "${TMP_DIR}/cookies:/data/cookies:ro" \
+            -v "${TMP_DIR}/cookies:/data/cookies" \
             -v "${TMP_DIR}/app.toml:/app/configs/app.toml:ro" \
             voeid/biliup-live:ci doctor --config /app/configs/app.toml
 
-          rm -rf "${TMP_DIR}"
+          CID="$(docker run -d -p 18090:8090 \
+            -v "${TMP_DIR}/rec:/srv/bililive" \
+            -v "${TMP_DIR}/data:/app/data" \
+            -v "${TMP_DIR}/logs:/app/logs" \
+            -v "${TMP_DIR}/cookies:/data/cookies" \
+            -v "${TMP_DIR}/app.toml:/app/configs/app.toml:ro" \
+            voeid/biliup-live:ci serve --config /app/configs/app.toml --no-daemon)"
+
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true; rm -rf "${TMP_DIR}"' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18090/api/v1/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:18090/api/v1/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:18090/ | grep -q '<div id="root"></div>'
 
   publish-docker:
     name: 构建并推送双架构镜像至 Docker Hub

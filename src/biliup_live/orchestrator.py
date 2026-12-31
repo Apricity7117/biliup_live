@@ -20,7 +20,7 @@ from biliup_live.db import StateStore
 from biliup_live.remuxer import FlvRemuxer
 from biliup_live.scanner import RoomScanner, RoomScanResult
 from biliup_live.season_worker import SeasonWorker, SeasonWorkerSummary
-from biliup_live.uploader import RoomUploadSummary, UploadCoordinator
+from biliup_live.uploader import ArchiveCandidateItem, RoomUploadSummary, UploadCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ class Orchestrator:
                     logger.warning(msg)
                     summary.warnings.append(msg)
 
-        # 2. 按白名单房间逐个扫描与上传
+        # 2. 扫描全部启用白名单房间，并按生效归档键聚合（同合集共享组跨别名合并排序）
         if not skip_upload_stage:
             scanner = RoomScanner(self.config, self.store, now_fn=self._now)
             coordinator = UploadCoordinator(
@@ -147,8 +147,12 @@ class Orchestrator:
                 self.biliup,
                 self.remuxer,
                 sleep_fn=self._sleep,
+                now_fn=self._now,
             )
             rooms = self.config.enabled_rooms(alias_filter=alias_filter)
+            grouped_items: dict[str, list[ArchiveCandidateItem]] = {}
+            group_order: list[str] = []
+
             for room in rooms:
                 scan_res = scanner.scan_room(
                     room,
@@ -157,15 +161,27 @@ class Orchestrator:
                     persist_skips=not dry_run,
                 )
                 summary.scan_results.append(scan_res)
+                if not scan_res.candidates:
+                    continue
 
-                upload_res = coordinator.process_room_candidates(
-                    room,
-                    scan_res.candidates,
+                effective = self.config.resolve_room(room)
+                archive_key = effective.archive_key
+                if archive_key not in grouped_items:
+                    grouped_items[archive_key] = []
+                    group_order.append(archive_key)
+                for cand in scan_res.candidates:
+                    grouped_items[archive_key].append(
+                        ArchiveCandidateItem(room=room, effective=effective, candidate=cand)
+                    )
+
+            for archive_key in group_order:
+                group_summaries = coordinator.process_archive_group(
+                    archive_key,
+                    grouped_items[archive_key],
                     dry_run=dry_run,
                 )
-                summary.upload_summaries.append(upload_res)
-
-                if upload_res.aborted_by_rate_limit:
+                summary.upload_summaries.extend(group_summaries)
+                if any(item.aborted_by_rate_limit for item in group_summaries):
                     summary.aborted_by_rate_limit = True
                     break
 

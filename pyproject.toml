@@ -9,9 +9,12 @@ description = "连接 bililive-go 与 Rust 版 biliup 的轻量级直播录播�
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115.0",
     "httpx>=0.28.0",
     "pydantic>=2.10.0",
+    "python-multipart>=0.0.20",
     "typer>=0.15.0",
+    "uvicorn[standard]>=0.32.0",
 ]
 
 [project.scripts]

@@ -243,6 +243,23 @@ class SeasonWorker:
                 section_id=section_id,
                 last_error=None,
             )
+            # 若原共享归档组以 season_name 或 season_id 暂存键，解析出 section_id 后自动迁键
+            room = self.config.find_room(task.platform, task.alias)
+            if room is not None and section_id:
+                eff = self.config.resolve_room(room)
+                if (
+                    eff.archive_mode == "shared_season"
+                    and eff.archive_key != f"section:{section_id}"
+                ):
+                    self.store.migrate_archive_key(
+                        eff.archive_key,
+                        f"section:{section_id}",
+                        scope_type="section",
+                        season_id=season_id,
+                        section_id=section_id,
+                        season_name=task.season_name,
+                        section_title=task.section_title,
+                    )
             msg = f"稿件 {task.bvid} 已加入小节 {section_id}（排序={task.sort_mode}）"
             logger.info(msg)
             summary.messages.append(msg)

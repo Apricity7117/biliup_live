@@ -1,4 +1,13 @@
-# 多阶段构建：支持 linux/amd64 与 linux/arm64
+# 多阶段构建：支持 linux/amd64 与 linux/arm64（运行镜像不含 Node.js）
+FROM node:22-slim AS frontend_builder
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend ./
+RUN npm run build
+
+
 FROM ghcr.io/astral-sh/uv:0.11 AS uv_bin
 
 FROM python:3.12-slim AS builder
@@ -51,15 +60,22 @@ RUN if [ "${INSTALL_BILIUP}" = "true" ]; then \
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
+COPY --from=frontend_builder /frontend/dist /app/frontend_dist
 COPY configs/compatibility.toml /app/configs/compatibility.toml
 COPY configs/app.example.toml /app/configs/app.example.toml
 
-RUN mkdir -p /app/data /app/logs /data/cookies /srv/bililive \
-    && chmod -R 0777 /app/data /app/logs
+RUN mkdir -p /app/data/covers /app/logs /data/cookies /srv/bililive \
+    && chmod -R 0777 /app/data /app/logs /data/cookies
 
 ENV PATH="/app/.venv/bin:${PATH}" \
+    HOME="/app/data" \
+    XDG_DATA_HOME="/app/data/.local/share" \
+    XDG_CONFIG_HOME="/app/data/.config" \
+    XDG_CACHE_HOME="/app/data/.cache" \
     TZ="Asia/Shanghai" \
     PYTHONUNBUFFERED="1"
 
+EXPOSE 8090
+
 ENTRYPOINT ["biliup-live"]
-CMD ["daemon", "--config", "/app/configs/app.toml"]
+CMD ["serve", "--config", "/app/configs/app.toml"]

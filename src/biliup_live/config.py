@@ -38,8 +38,14 @@ ALLOWED_UPLOAD_LINES: frozenset[str] = frozenset(
 # B 站单稿件最大分 P 硬上限
 MAX_BILIBILI_PARTS = 200
 
+# B 站定时发布延迟时间约束（4 小时 ～ 15 天）
+MIN_DTIME_SECONDS = 4 * 3600
+MAX_DTIME_SECONDS = 15 * 24 * 3600
+
 SubmitMode = Literal["app", "web", "b-cut-android"]
 SortMode = Literal["tail", "top"]
+ArchiveMode = Literal["shared_season", "isolated"]
+RemotePartCheckFailPolicy = Literal["abort", "use_local"]
 
 
 class TestedBaseline(BaseModel):
@@ -122,6 +128,25 @@ class BililiveSection(BaseModel):
         return cleaned
 
 
+class WebSection(BaseModel):
+    """一体化 Web 运维台启动与本地目录配置。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = Field(default="0.0.0.0", min_length=1)
+    port: int = Field(default=8090, ge=1, le=65535)
+    cookies_dir: Path | None = None
+    covers_dir: Path = Path("../data/covers")
+    static_dir: Path | None = None
+
+    @field_validator("cookies_dir", "static_dir", mode="before")
+    @classmethod
+    def _empty_optional_path_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
 class UploadSection(BaseModel):
     """全局默认投稿与抗限流配置。"""
 
@@ -130,11 +155,23 @@ class UploadSection(BaseModel):
     default_cookie: Path
     default_cover: Path | None = None
     default_tid: int = Field(default=65, gt=0)
+    default_tid_v2: int | None = Field(default=None, gt=0)
     default_copyright: Literal[1, 2] = 2
     default_tags: list[str] = Field(default_factory=lambda: ["直播回放"])
     default_source: str = "{platform}直播"
     default_desc: str = "{display_name}的直播回放"
+    default_dynamic: str = ""
     default_title_template: str = "{display_name}的直播回放_{date}"
+    default_dtime_seconds: int | None = Field(
+        default=None, ge=MIN_DTIME_SECONDS, le=MAX_DTIME_SECONDS
+    )
+    default_no_reprint: bool = False
+    default_dolby: bool = False
+    default_lossless_music: bool = False
+    default_charging_pay: bool = False
+    default_up_selection_reply: bool = False
+    default_up_close_reply: bool = False
+    default_up_close_danmu: bool = False
     max_parts_per_video: int = Field(default=195, gt=0, le=MAX_BILIBILI_PARTS)
     min_file_size_mb: float = Field(default=5.0, ge=0)
     max_file_size_gib: float = Field(default=16.0, gt=0)
@@ -145,6 +182,8 @@ class UploadSection(BaseModel):
     rate_limit_backoff_minutes: list[int] = Field(default_factory=lambda: [5, 10, 20, 40])
     rate_limit_abort_streak: int = Field(default=3, ge=1)
     delete_after_upload: bool = True
+    verify_remote_parts_before_append: bool = True
+    remote_part_check_fail_policy: RemotePartCheckFailPolicy = "abort"
 
     @field_validator("default_cover", mode="before")
     @classmethod
@@ -227,13 +266,24 @@ class RoomConfig(BaseModel):
     cookie: Path | None = None
     cover: Path | None = None
     tid: int | None = Field(default=None, gt=0)
+    tid_v2: int | None = Field(default=None, gt=0)
     copyright: Literal[1, 2] | None = None
     tags: list[str] | None = None
     source: str | None = None
     desc: str | None = None
+    dynamic: str | None = None
+    dtime_seconds: int | None = Field(default=None, ge=MIN_DTIME_SECONDS, le=MAX_DTIME_SECONDS)
+    no_reprint: bool | None = None
+    dolby: bool | None = None
+    lossless_music: bool | None = None
+    charging_pay: bool | None = None
+    up_selection_reply: bool | None = None
+    up_close_reply: bool | None = None
+    up_close_danmu: bool | None = None
     is_only_self: bool = False
     max_parts_per_video: int | None = Field(default=None, gt=0, le=MAX_BILIBILI_PARTS)
     submit: SubmitMode | None = None
+    archive_mode: ArchiveMode | None = None
     season_id: int | None = Field(default=None, gt=0)
     section_id: int | None = Field(default=None, gt=0)
     season_name: str | None = None
@@ -289,13 +339,24 @@ class EffectiveRoomSettings:
     cookie: Path
     cover: Path | None
     tid: int
+    tid_v2: int | None
     copyright: int
     tags: tuple[str, ...]
     source: str
     desc: str
+    dynamic: str
+    dtime_seconds: int | None
+    no_reprint: bool
+    dolby: bool
+    lossless_music: bool
+    charging_pay: bool
+    up_selection_reply: bool
+    up_close_reply: bool
+    up_close_danmu: bool
     is_only_self: bool
     max_parts_per_video: int
     submit: SubmitMode | None
+    archive_mode: ArchiveMode
     season_id: int | None
     section_id: int | None
     season_name: str | None
@@ -310,6 +371,29 @@ class EffectiveRoomSettings:
             or self.season_id is not None
             or bool(self.season_name)
         )
+
+    @property
+    def archive_scope_type(self) -> Literal["section", "season", "season_name", "room"]:
+        """返回生效的归档锚点类型。"""
+        if self.archive_mode == "shared_season" and self.has_season_target:
+            if self.section_id is not None:
+                return "section"
+            if self.season_id is not None:
+                return "season"
+            return "season_name"
+        return "room"
+
+    @property
+    def archive_key(self) -> str:
+        """返回该房间当前归属的活跃稿件归档键。"""
+        scope = self.archive_scope_type
+        if scope == "section":
+            return f"section:{self.section_id}"
+        if scope == "season":
+            return f"season:{self.season_id}:{self.section_title}"
+        if scope == "season_name":
+            return f"season_name:{self.season_name}:{self.section_title}"
+        return f"room:{self.platform}/{self.alias}"
 
     def render_title(self, date_yymmdd: str) -> str:
         """按模板渲染新开稿件标题。"""
@@ -337,6 +421,17 @@ class EffectiveRoomSettings:
             date=date_yymmdd,
         )
 
+    def render_dynamic(self, date_yymmdd: str) -> str:
+        """渲染粉丝动态字段。"""
+        if not self.dynamic:
+            return ""
+        return self.dynamic.format(
+            platform=self.platform,
+            alias=self.alias,
+            display_name=self.display_name,
+            date=date_yymmdd,
+        )
+
 
 class AppConfig(BaseModel):
     """完整应用配置根模型。"""
@@ -347,7 +442,8 @@ class AppConfig(BaseModel):
     bililive: BililiveSection = Field(default_factory=BililiveSection)
     upload: UploadSection
     season: SeasonSection = Field(default_factory=SeasonSection)
-    rooms: list[RoomConfig] = Field(min_length=1)
+    web: WebSection = Field(default_factory=WebSection)
+    rooms: list[RoomConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_unique_rooms(self) -> AppConfig:
@@ -359,6 +455,13 @@ class AppConfig(BaseModel):
                 )
             seen.add(room.room_key)
         return self
+
+    @property
+    def effective_cookies_dir(self) -> Path:
+        """返回账号凭证目录（未单独配置时默认取默认凭证所在目录）。"""
+        if self.web.cookies_dir is not None:
+            return self.web.cookies_dir
+        return self.upload.default_cookie.parent
 
     @property
     def min_file_size_bytes(self) -> int:
@@ -394,6 +497,14 @@ class AppConfig(BaseModel):
     def resolve_room(self, room: RoomConfig) -> EffectiveRoomSettings:
         """合并全局默认与房间覆写，返回生效配置。"""
         display_name = (room.display_name or room.alias).strip()
+        has_season = not room.is_only_self and (
+            room.section_id is not None
+            or room.season_id is not None
+            or bool(room.season_name and room.season_name.strip())
+        )
+        effective_archive_mode: ArchiveMode = (
+            (room.archive_mode or "shared_season") if has_season else "isolated"
+        )
         return EffectiveRoomSettings(
             platform=room.platform,
             alias=room.alias,
@@ -402,12 +513,48 @@ class AppConfig(BaseModel):
             cookie=room.cookie or self.upload.default_cookie,
             cover=room.cover if room.cover is not None else self.upload.default_cover,
             tid=room.tid if room.tid is not None else self.upload.default_tid,
+            tid_v2=room.tid_v2 if room.tid_v2 is not None else self.upload.default_tid_v2,
             copyright=(
                 room.copyright if room.copyright is not None else self.upload.default_copyright
             ),
             tags=tuple(room.tags if room.tags is not None else self.upload.default_tags),
             source=room.source if room.source is not None else self.upload.default_source,
             desc=room.desc if room.desc is not None else self.upload.default_desc,
+            dynamic=room.dynamic if room.dynamic is not None else self.upload.default_dynamic,
+            dtime_seconds=(
+                room.dtime_seconds
+                if room.dtime_seconds is not None
+                else self.upload.default_dtime_seconds
+            ),
+            no_reprint=(
+                room.no_reprint if room.no_reprint is not None else self.upload.default_no_reprint
+            ),
+            dolby=room.dolby if room.dolby is not None else self.upload.default_dolby,
+            lossless_music=(
+                room.lossless_music
+                if room.lossless_music is not None
+                else self.upload.default_lossless_music
+            ),
+            charging_pay=(
+                room.charging_pay
+                if room.charging_pay is not None
+                else self.upload.default_charging_pay
+            ),
+            up_selection_reply=(
+                room.up_selection_reply
+                if room.up_selection_reply is not None
+                else self.upload.default_up_selection_reply
+            ),
+            up_close_reply=(
+                room.up_close_reply
+                if room.up_close_reply is not None
+                else self.upload.default_up_close_reply
+            ),
+            up_close_danmu=(
+                room.up_close_danmu
+                if room.up_close_danmu is not None
+                else self.upload.default_up_close_danmu
+            ),
             is_only_self=room.is_only_self,
             max_parts_per_video=(
                 room.max_parts_per_video
@@ -415,6 +562,7 @@ class AppConfig(BaseModel):
                 else self.upload.max_parts_per_video
             ),
             submit=room.submit if room.submit is not None else self.upload.submit,
+            archive_mode=effective_archive_mode,
             season_id=room.season_id,
             section_id=room.section_id,
             season_name=room.season_name.strip() if room.season_name else None,
@@ -426,6 +574,48 @@ class AppConfig(BaseModel):
             sort_mode=room.sort_mode or self.season.default_sort_mode,
         )
 
+    def validate_business_rules(self, *, strict_private_season: bool = True) -> None:
+        """校验跨房间业务一致性规则（同共享合集账号一致、私密房不可绑合集）。
+
+        Args:
+            strict_private_season: 为真时禁止私密房间同时配置合集目标。
+
+        Raises:
+            ValueError: 违反任一业务一致性规则。
+        """
+        shared_groups: dict[str, list[EffectiveRoomSettings]] = {}
+        for room in self.rooms:
+            if strict_private_season and room.is_only_self and (
+                room.section_id is not None
+                or room.season_id is not None
+                or bool(room.season_name and room.season_name.strip())
+            ):
+                raise ValueError(
+                    f"房间 {room.platform}/{room.alias} 已开启仅自己可见，不能同时绑定合集"
+                )
+            if not room.enabled:
+                continue
+            eff = self.resolve_room(room)
+            if eff.archive_mode == "shared_season" and eff.has_season_target:
+                shared_groups.setdefault(eff.archive_key, []).append(eff)
+
+        for archive_key, members in shared_groups.items():
+            if len(members) <= 1:
+                continue
+            cookies = {str(m.cookie.expanduser().resolve()) for m in members}
+            if len(cookies) > 1:
+                names = "、".join(f"{m.platform}/{m.alias}" for m in members)
+                raise ValueError(
+                    f"共享合集分组 {archive_key} 下的启用房间（{names}）使用了不同的账号凭证，"
+                    "同共享活跃稿件分组必须使用同一 B 站账号凭证"
+                )
+
+
+class StrictTomlAppConfig(AppConfig):
+    """一期兼容的严格 TOML 启动模型（要求至少配置 1 个白名单房间）。"""
+
+    rooms: list[RoomConfig] = Field(min_length=1)
+
 
 def _resolve_relative(path: Path, base_dir: Path) -> Path:
     """将相对路径按配置文件所在目录解析为规范绝对路径。"""
@@ -435,11 +625,36 @@ def _resolve_relative(path: Path, base_dir: Path) -> Path:
     return (base_dir / expanded).resolve()
 
 
-def load_config(config_path: Path | str) -> AppConfig:
+def normalize_config_paths(cfg: AppConfig, base_dir: Path) -> AppConfig:
+    """将配置模型中的所有相对路径基于指定目录规范化为绝对路径。"""
+    cfg.app.recordings_root = _resolve_relative(cfg.app.recordings_root, base_dir)
+    cfg.app.db_path = _resolve_relative(cfg.app.db_path, base_dir)
+    cfg.app.log_dir = _resolve_relative(cfg.app.log_dir, base_dir)
+    cfg.app.compatibility_path = _resolve_relative(cfg.app.compatibility_path, base_dir)
+    cfg.upload.default_cookie = _resolve_relative(cfg.upload.default_cookie, base_dir)
+    if cfg.upload.default_cover is not None:
+        cfg.upload.default_cover = _resolve_relative(cfg.upload.default_cover, base_dir)
+    if cfg.web.cookies_dir is not None:
+        cfg.web.cookies_dir = _resolve_relative(cfg.web.cookies_dir, base_dir)
+    cfg.web.covers_dir = _resolve_relative(cfg.web.covers_dir, base_dir)
+    if cfg.web.static_dir is not None:
+        cfg.web.static_dir = _resolve_relative(cfg.web.static_dir, base_dir)
+
+    for room in cfg.rooms:
+        if room.cookie is not None:
+            room.cookie = _resolve_relative(room.cookie, base_dir)
+        if room.cover is not None:
+            room.cover = _resolve_relative(room.cover, base_dir)
+
+    return cfg
+
+
+def load_config(config_path: Path | str, *, allow_empty_rooms: bool = False) -> AppConfig:
     """读取并校验 TOML 主配置文件，同时解析其中的相对路径。
 
     Args:
         config_path: 主配置文件路径。
+        allow_empty_rooms: 是否允许白名单房间列表为空（Web 引导启动时可开启）。
 
     Returns:
         校验并规范化路径后的 AppConfig 实例。
@@ -455,25 +670,10 @@ def load_config(config_path: Path | str) -> AppConfig:
     with path.open("rb") as fh:
         raw = tomllib.load(fh)
 
-    cfg = AppConfig.model_validate(raw)
+    model_cls = AppConfig if allow_empty_rooms else StrictTomlAppConfig
+    cfg = model_cls.model_validate(raw)
     base_dir = path.parent
-
-    # 统一将相对路径相对配置文件目录绝对化，避免受当前工作目录影响
-    cfg.app.recordings_root = _resolve_relative(cfg.app.recordings_root, base_dir)
-    cfg.app.db_path = _resolve_relative(cfg.app.db_path, base_dir)
-    cfg.app.log_dir = _resolve_relative(cfg.app.log_dir, base_dir)
-    cfg.app.compatibility_path = _resolve_relative(cfg.app.compatibility_path, base_dir)
-    cfg.upload.default_cookie = _resolve_relative(cfg.upload.default_cookie, base_dir)
-    if cfg.upload.default_cover is not None:
-        cfg.upload.default_cover = _resolve_relative(cfg.upload.default_cover, base_dir)
-
-    for room in cfg.rooms:
-        if room.cookie is not None:
-            room.cookie = _resolve_relative(room.cookie, base_dir)
-        if room.cover is not None:
-            room.cover = _resolve_relative(room.cover, base_dir)
-
-    return cfg
+    return normalize_config_paths(AppConfig.model_validate(cfg.model_dump()), base_dir)
 
 
 def load_compatibility_manifest(manifest_path: Path | str) -> CompatibilityManifest:

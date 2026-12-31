@@ -239,6 +239,24 @@ alias = "主播A"
 
     def fake_biliup(cmd: list[str]) -> CliResult:
         cmds.append(cmd)
+        if "video" in cmd and "status" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "bvid": "BV1TEST00001",
+                            "aid": 100,
+                            "title": "存量稿件",
+                            "state": 0,
+                            "state_desc": "开放浏览",
+                            "videos_count": 75,
+                        },
+                    }
+                ),
+                "",
+            )
         return CliResult(
             0,
             json.dumps(
@@ -257,6 +275,252 @@ alias = "主播A"
     )
     res = orch.run_once()
     assert res.total_uploaded == 1
-    assert len(cmds) == 1
-    assert "append" in cmds[0] and "BV1TEST00001" in cmds[0]
+    assert len(cmds) == 2
+    assert "status" in cmds[0] and "BV1TEST00001" in cmds[0]
+    assert "append" in cmds[1] and "BV1TEST00001" in cmds[1]
     assert store.get_alias_state("抖音", "主播A").part_count == 76
+
+
+def test_e2e_shared_season_multi_alias_and_isolated_switch(tmp_path: Path) -> None:
+    """两别名共享同合集时跨别名按时间序共用活跃稿件与满额切稿，切回独立模式各自建稿并入同合集。"""
+    cfg_path = tmp_path / "app.toml"
+    cfg_path.write_text(
+        f"""
+[app]
+recordings_root = "{(tmp_path / 'rec').as_posix()}"
+db_path = "{(tmp_path / 'state.db').as_posix()}"
+log_dir = "{(tmp_path / 'logs').as_posix()}"
+file_stable_seconds = 60
+
+[upload]
+default_cookie = "{(tmp_path / 'main.json').as_posix()}"
+max_parts_per_video = 2
+min_file_size_mb = 0.001
+file_interval_seconds = 0
+lines = ["bda2"]
+
+[[rooms]]
+platform = "抖音"
+alias = "主号"
+display_name = "合集主播"
+season_id = 100001
+section_id = 200001
+archive_mode = "shared_season"
+
+[[rooms]]
+platform = "B站"
+alias = "副号"
+display_name = "合集主播"
+season_id = 100001
+section_id = 200001
+archive_mode = "shared_season"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    store = StateStore(cfg.app.db_path)
+
+    now = 1_800_000_000.0
+    old = now - 600.0
+    # 交错时间：副号 09:00 -> 主号 10:00 -> 副号 11:00
+    f1 = tmp_path / "rec" / "B站" / "副号" / "videos" / "[2026-12-01 09-00-00][副号][1].mp4"
+    f2 = tmp_path / "rec" / "抖音" / "主号" / "videos" / "[2026-12-01 10-00-00][主号][2].mp4"
+    f3 = tmp_path / "rec" / "B站" / "副号" / "videos" / "[2026-12-01 11-00-00][副号][3].mp4"
+    for f in (f1, f2, f3):
+        _write_video(f, old)
+
+    bvid_seq = iter(["BV1SHARED01", "BV1SHARED02", "BV1ISO_A003", "BV1ISO_B004"])
+    parts: dict[str, int] = {}
+    upload_order: list[tuple[str, str, str]] = []
+    season_added: list[str] = []
+
+    def fake_biliup(cmd: list[str]) -> CliResult:
+        if "video" in cmd and "upload" in cmd:
+            bvid = next(bvid_seq)
+            parts[bvid] = 1
+            upload_order.append(("create", bvid, Path(cmd[-1]).name))
+            return CliResult(
+                0,
+                json.dumps({"success": True, "data": {"bvid": bvid, "aid": 1, "videos_count": 1}}),
+                "",
+            )
+        if "video" in cmd and "append" in cmd:
+            bvid = cmd[cmd.index("append") + 1]
+            parts[bvid] += 1
+            upload_order.append(("append", bvid, Path(cmd[-1]).name))
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {"vid": bvid, "appended": 1, "total_parts": parts[bvid]},
+                    }
+                ),
+                "",
+            )
+        if "video" in cmd and "status" in cmd:
+            bvid = cmd[-1]
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "bvid": bvid,
+                            "aid": 1,
+                            "title": "mock",
+                            "state": 0,
+                            "state_desc": "开放浏览",
+                            "videos_count": parts.get(bvid, 1),
+                        },
+                    }
+                ),
+                "",
+            )
+        if "season" in cmd and "add" in cmd:
+            bvid = cmd[cmd.index("--vid") + 1]
+            season_added.append(bvid)
+            return CliResult(0, json.dumps({"success": True, "data": {"section_id": 200001}}), "")
+        raise AssertionError(cmd)
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        biliup_client=BiliupClient("biliup", runner=fake_biliup),
+        remuxer=FlvRemuxer("ffmpeg"),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: now,
+    )
+    res1 = orch.run_once(force_season_check=True)
+    assert res1.total_uploaded == 3
+    # 验证跨别名按录制时间严格正序：副号09:00建稿 -> 主号10:00追加 -> 副号11:00满2P切新稿
+    assert upload_order == [
+        ("create", "BV1SHARED01", f1.name),
+        ("append", "BV1SHARED01", f2.name),
+        ("create", "BV1SHARED02", f3.name),
+    ]
+    assert season_added == ["BV1SHARED01", "BV1SHARED02"]
+    shared_target = store.get_archive_target("section:200001")
+    assert shared_target is not None
+    assert shared_target.active_bvid == "BV1SHARED02"
+    assert shared_target.part_count == 1
+
+    # 切换两房间为 isolated 独立稿件模式，但仍绑定同一合集小节 200001
+    for room in cfg.rooms:
+        room.archive_mode = "isolated"
+    f4 = tmp_path / "rec" / "抖音" / "主号" / "videos" / "[2026-12-02 10-00-00][主号][4].mp4"
+    f5 = tmp_path / "rec" / "B站" / "副号" / "videos" / "[2026-12-02 11-00-00][副号][5].mp4"
+    _write_video(f4, old)
+    _write_video(f5, old)
+
+    res2 = orch.run_once(force_season_check=True)
+    assert res2.total_uploaded == 2
+    assert store.get_archive_target("room:抖音/主号").active_bvid == "BV1ISO_A003"
+    assert store.get_archive_target("room:B站/副号").active_bvid == "BV1ISO_B004"
+    assert season_added == ["BV1SHARED01", "BV1SHARED02", "BV1ISO_A003", "BV1ISO_B004"]
+
+
+def test_e2e_remote_part_check_rollover_and_safe_abort(tmp_path: Path) -> None:
+    """追加前线上分 P 核对满额时自动转新稿；线上查询失败按 abort 策略保留文件不误切。"""
+    cfg_path = tmp_path / "app.toml"
+    cfg_path.write_text(
+        f"""
+[app]
+recordings_root = "{(tmp_path / 'rec').as_posix()}"
+db_path = "{(tmp_path / 'state.db').as_posix()}"
+log_dir = "{(tmp_path / 'logs').as_posix()}"
+file_stable_seconds = 60
+
+[upload]
+default_cookie = "{(tmp_path / 'main.json').as_posix()}"
+max_parts_per_video = 10
+min_file_size_mb = 0.001
+file_interval_seconds = 0
+lines = ["bda2"]
+verify_remote_parts_before_append = true
+remote_part_check_fail_policy = "abort"
+
+[[rooms]]
+platform = "抖音"
+alias = "主播A"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    store = StateStore(cfg.app.db_path)
+    # 本地误记为 8 P，但线上其实已满 10 P
+    store.upsert_archive_target("room:抖音/主播A", "BV1OLD0001", 8, mark_synced=True)
+
+    now = 1_800_000_000.0
+    v1 = tmp_path / "rec" / "抖音" / "主播A" / "videos" / "[2026-12-03 10-00-00][主播A][1].mp4"
+    _write_video(v1, now - 600.0)
+
+    def runner_remote_full(cmd: list[str]) -> CliResult:
+        if "video" in cmd and "status" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "bvid": "BV1OLD0001",
+                            "aid": 1,
+                            "title": "旧稿",
+                            "state": 0,
+                            "state_desc": "开放浏览",
+                            "videos_count": 10,
+                        },
+                    }
+                ),
+                "",
+            )
+        if "video" in cmd and "upload" in cmd:
+            return CliResult(
+                0,
+                json.dumps(
+                    {"success": True, "data": {"bvid": "BV1ROLLOVER", "aid": 2, "videos_count": 1}}
+                ),
+                "",
+            )
+        raise AssertionError(f"已满额不应调用 append: {cmd}")
+
+    orch = Orchestrator(
+        cfg,
+        store,
+        biliup_client=BiliupClient("biliup", runner=runner_remote_full),
+        remuxer=FlvRemuxer("ffmpeg"),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: now,
+    )
+    r1 = orch.run_once()
+    assert r1.total_uploaded == 1
+    assert store.get_archive_target("room:抖音/主播A").active_bvid == "BV1ROLLOVER"
+    assert store.get_archive_target("room:抖音/主播A").part_count == 1
+
+    # 下一个视频：线上 status 查询瞬时失败 -> abort 策略应保留原文件、不新建也不追加
+    v2 = tmp_path / "rec" / "抖音" / "主播A" / "videos" / "[2026-12-03 12-00-00][主播A][2].mp4"
+    _write_video(v2, now - 600.0)
+
+    def runner_status_fail(cmd: list[str]) -> CliResult:
+        if "video" in cmd and "status" in cmd:
+            return CliResult(
+                6,
+                json.dumps(
+                    {"success": False, "error": {"code": "NETWORK_ERROR", "message": "timeout"}}
+                ),
+                "",
+            )
+        raise AssertionError(f"核对失败时不应继续上传: {cmd}")
+
+    orch2 = Orchestrator(
+        cfg,
+        store,
+        biliup_client=BiliupClient("biliup", runner=runner_status_fail),
+        remuxer=FlvRemuxer("ffmpeg"),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: now,
+    )
+    r2 = orch2.run_once()
+    assert r2.total_failed == 1
+    assert v2.is_file()
+    assert store.get_archive_target("room:抖音/主播A").active_bvid == "BV1ROLLOVER"
