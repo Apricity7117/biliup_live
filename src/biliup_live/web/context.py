@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from biliup_live.bilibili_login import BilibiliLoginService
 from biliup_live.bililive_client import BililiveClient
 from biliup_live.biliup_client import BiliupClient, VideoCategory
 from biliup_live.config import AppConfig
@@ -63,6 +64,7 @@ class WebContext:
         biliup_factory: Callable[[AppConfig], BiliupClient] | None = None,
         bililive_factory: Callable[[AppConfig], BililiveClient | None] | None = None,
         remuxer_factory: Callable[[AppConfig], FlvRemuxer] | None = None,
+        login_service: BilibiliLoginService | None = None,
         static_dir: Path | None = None,
         manage_daemon_lifecycle: bool = False,
     ) -> None:
@@ -73,6 +75,7 @@ class WebContext:
         self._biliup_factory = biliup_factory
         self._bililive_factory = bililive_factory
         self._remuxer_factory = remuxer_factory
+        self.login_service = login_service or BilibiliLoginService()
         self.static_dir = static_dir
         self.manage_daemon_lifecycle = manage_daemon_lifecycle
         self._categories_cache: dict[str, tuple[float, list[VideoCategory]]] = {}
@@ -160,6 +163,10 @@ class WebContext:
         items = client.list_categories(cookie)
         self._categories_cache[key] = (now, items)
         return items
+
+    def invalidate_categories_cache(self) -> None:
+        """清空分区列表短时缓存，便于新账号登录后重新拉取。"""
+        self._categories_cache.clear()
 
     def resolve_static_dir(self) -> Path | None:
         """解析前端静态构建目录（显式参数 > 配置 web.static_dir > 内置路径）。"""

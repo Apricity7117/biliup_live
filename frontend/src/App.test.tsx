@@ -271,7 +271,13 @@ describe('App 全页面导航与关键交互联调', () => {
     await waitFor(() => expect(screen.getByText(/预计追加到 BV1SHARED99/)).toBeInTheDocument())
     fireEvent.click(screen.getByText('关闭'))
 
-    // 4. 切换至「日志与自检」页查看 doctor 与日志
+    // 4. 切换至「全局配置与凭证」页确认已改为 B 站登录入口
+    fireEvent.click(screen.getAllByText('全局配置与凭证')[0])
+    await waitFor(() => expect(screen.getByText('B 站账号凭证管理')).toBeInTheDocument())
+    expect(screen.getByText('登录 B 站账号')).toBeInTheDocument()
+    expect(screen.queryByText('上传凭证 JSON')).not.toBeInTheDocument()
+
+    // 5. 切换至「日志与自检」页查看 doctor 与日志
     fireEvent.click(screen.getAllByText('日志与自检')[0])
     await waitFor(() => expect(screen.getByText('biliup CLI')).toBeInTheDocument())
     expect(screen.getByText('[INFO] ready')).toBeInTheDocument()

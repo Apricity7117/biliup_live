@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   KeyRound,
+  QrCode,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -18,6 +19,7 @@ import type {
   RemotePartCheckFailPolicy,
   SortMode,
 } from '../api/types'
+import { BilibiliLoginModal } from '../components/BilibiliLoginModal'
 import { SubmissionFormFields } from '../components/SubmissionFormFields'
 import { formatBytes, uploadSettingsToDefaults } from '../utils/submission-helpers'
 
@@ -56,7 +58,8 @@ export function SettingsPage({
 
   const [cookieList, setCookieList] = useState<CookieAccountInfo[]>(cookies)
   const [checkingCookie, setCheckingCookie] = useState<string | null>(null)
-  const [uploadingCookie, setUploadingCookie] = useState(false)
+  const [loginModalOpen, setLoginModalOpen] = useState(false)
+  const [loginTargetFilename, setLoginTargetFilename] = useState('')
   const [testResult, setTestResult] = useState<string | null>(null)
   const [testingBl, setTestingBl] = useState(false)
 
@@ -133,18 +136,21 @@ export function SettingsPage({
     }
   }
 
-  const handleUploadCookieFile = async (file: File) => {
-    setUploadingCookie(true)
+  const openLoginModal = (targetFilename = '') => {
     setError(null)
-    try {
-      const item = await api.uploadCookie(file)
-      setNotice(`凭证 ${item.filename} 上传成功（仅存储于凭证目录，接口全程脱敏）`)
-      onRefreshAll()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '上传凭证失败')
-    } finally {
-      setUploadingCookie(false)
-    }
+    setLoginTargetFilename(targetFilename)
+    setLoginModalOpen(true)
+  }
+
+  const handleLoginSuccess = (account: CookieAccountInfo) => {
+    const label = account.nickname
+      ? `${account.nickname}（UID: ${account.uid ?? '-'}）`
+      : account.uid
+        ? `UID ${account.uid}`
+        : account.filename
+    setNotice(`B 站账号 ${label} 登录成功，已保存至 ${account.filename}`)
+    setError(null)
+    onRefreshAll()
   }
 
   const handleTestBililive = async () => {
@@ -278,28 +284,26 @@ export function SettingsPage({
             <div>
               <h2 className="text-sm font-semibold text-slate-900">B 站账号凭证管理</h2>
               <p className="text-xs text-slate-500">
-                凭证目录：{settings.readonly_paths.cookies_dir}（支持本地上传与一键刷新，接口绝不泄露密钥）
+                凭证目录：{settings.readonly_paths.cookies_dir}（支持扫码、网页 Cookie、短信登录与一键刷新，接口绝不泄露密钥）
               </p>
             </div>
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800">
-            <Upload className="h-3.5 w-3.5" />
-            {uploadingCookie ? '上传中...' : '上传凭证 JSON'}
-            <input
-              type="file"
-              accept=".json"
-              className="hidden"
-              disabled={uploadingCookie}
-              onChange={(e) => {
-                const f = e.target.files?.[0]
-                if (f) void handleUploadCookieFile(f)
-                e.target.value = ''
-              }}
-            />
-          </label>
+          <button
+            type="button"
+            onClick={() => openLoginModal('')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+          >
+            <QrCode className="h-3.5 w-3.5" />
+            登录 B 站账号
+          </button>
         </div>
 
         <div className="space-y-2.5">
+          {cookieList.length === 0 && (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-500">
+              暂无 B 站账号凭证，请点击右上角「登录 B 站账号」扫码或通过网页 Cookie 登录。
+            </div>
+          )}
           {cookieList.map((ck) => (
             <div
               key={ck.path}
@@ -358,6 +362,14 @@ export function SettingsPage({
                     className={`h-3.5 w-3.5 ${checkingCookie === ck.filename ? 'animate-spin' : ''}`}
                   />
                   刷新登录态
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openLoginModal(ck.filename)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-700 hover:bg-slate-50"
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  重新登录
                 </button>
               </div>
             </div>
@@ -704,6 +716,15 @@ export function SettingsPage({
           <div>封面持久化目录：{settings.readonly_paths.covers_dir}</div>
         </div>
       </section>
+
+      {/* B 站账号登录弹窗 */}
+      <BilibiliLoginModal
+        open={loginModalOpen}
+        initialFilename={loginTargetFilename}
+        defaultSetAsDefault={cookieList.length === 0 || !cookieList.some((c) => c.is_default)}
+        onClose={() => setLoginModalOpen(false)}
+        onSuccess={handleLoginSuccess}
+      />
 
       {/* 导入备份弹窗 */}
       {importOpen && (

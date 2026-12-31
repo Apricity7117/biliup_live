@@ -36,6 +36,7 @@ def create_app(ctx: WebContext) -> FastAPI:
         finally:
             if ctx.manage_daemon_lifecycle:
                 ctx.controller.stop_daemon()
+            ctx.login_service.close()
 
     app = FastAPI(
         title="biliup-live Web 运维台",

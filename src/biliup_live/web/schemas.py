@@ -97,6 +97,65 @@ class CookieActionRequest(BaseModel):
     offline: bool = False
 
 
+class QrLoginStartResponse(BaseModel):
+    """启动 B 站扫码登录会话响应。"""
+
+    session_id: str
+    qr_url: str
+    expires_in: int
+
+
+class QrLoginPollRequest(BaseModel):
+    """轮询 B 站扫码登录状态请求。"""
+
+    session_id: str = Field(min_length=1)
+    filename: str | None = None
+    set_as_default: bool = False
+
+
+class QrLoginPollResponse(BaseModel):
+    """单次轮询 B 站扫码登录状态响应（严格脱敏）。"""
+
+    status: Literal["pending", "scanned", "confirmed", "expired"]
+    message: str
+    account: CookieAccountInfo | None = None
+
+
+class WebCookieLoginRequest(BaseModel):
+    """使用网页端 Cookie 换取 B 站完整凭证请求。"""
+
+    sessdata: str | None = None
+    bili_jct: str | None = None
+    raw_cookie: str | None = None
+    filename: str | None = None
+    set_as_default: bool = False
+
+
+class SmsSendRequest(BaseModel):
+    """发送 B 站登录短信验证码请求。"""
+
+    phone: str = Field(min_length=6, max_length=20)
+    country_code: int = Field(default=86, ge=1, le=9999)
+
+
+class SmsSendResponse(BaseModel):
+    """发送短信验证码结果响应。"""
+
+    status: Literal["sent", "recaptcha_required"]
+    message: str
+    session_id: str | None = None
+    recaptcha_url: str | None = None
+
+
+class SmsVerifyRequest(BaseModel):
+    """提交短信验证码完成 B 站登录请求。"""
+
+    session_id: str = Field(min_length=1)
+    code: str = Field(min_length=4, max_length=8)
+    filename: str | None = None
+    set_as_default: bool = False
+
+
 class CoverItem(BaseModel):
     """本地已上传封面图条目。"""
 

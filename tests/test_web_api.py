@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 from fastapi.testclient import TestClient
 
+from biliup_live.bilibili_login import BilibiliLoginService
 from biliup_live.bililive_client import BililiveClient
 from biliup_live.biliup_client import BiliupClient, CliResult
 from biliup_live.config_store import load_runtime_config
@@ -25,6 +26,7 @@ def _setup_test_env(
     *,
     web_token: str = "",
     biliup_runner=None,
+    login_service: BilibiliLoginService | None = None,
     static_dir: Path | None = None,
 ):
     rec_root = tmp_path / "rec"
@@ -297,6 +299,7 @@ archive_mode = "shared_season"
         biliup_factory=bu_factory,
         bililive_factory=bl_factory,
         remuxer_factory=rmx_factory,
+        login_service=login_service,
         static_dir=static_dir,
     )
     return TestClient(create_app(ctx)), ctx, calls, tmp_path
@@ -560,3 +563,111 @@ def test_web_token_auth_and_singleflight_409_and_spa(tmp_path: Path) -> None:
         ).status_code
         == 200
     )
+
+
+def test_bilibili_qrcode_web_cookie_and_sms_login_routes(tmp_path: Path) -> None:
+    """验证扫码登录、网页 Cookie 登录、短信登录路由、脱敏保护、设为默认与路径穿越拦截。"""
+    qr_polls = 0
+
+    def login_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal qr_polls
+        login_data = {
+            "cookie_info": {
+                "cookies": [
+                    {"name": "SESSDATA", "value": "NEVER_LEAK_SESSDATA"},
+                    {"name": "bili_jct", "value": "NEVER_LEAK_JCT"},
+                ]
+            },
+            "sso": ["https://passport.bilibili.com/api/v2/sso"],
+            "token_info": {
+                "access_token": "NEVER_LEAK_ACCESS",
+                "expires_in": 15552000,
+                "mid": 952700,
+                "refresh_token": "NEVER_LEAK_REFRESH",
+            },
+        }
+        if request.url.path == "/x/passport-tv-login/qrcode/auth_code":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"url": "https://passport.bilibili.com/scan?id=1", "auth_code": "AC99"},
+                },
+            )
+        if request.url.path == "/x/passport-tv-login/qrcode/poll":
+            qr_polls += 1
+            if qr_polls == 1:
+                return httpx.Response(200, json={"code": 86090, "message": "已扫码"})
+            return httpx.Response(200, json={"code": 0, "data": login_data})
+        if request.url.path == "/x/passport-tv-login/h5/qrcode/confirm":
+            return httpx.Response(200, json={"code": 0, "message": "0"})
+        if request.url.path == "/x/passport-login/sms/send":
+            return httpx.Response(200, json={"code": 0, "data": {"captcha_key": "CK1"}})
+        if request.url.path == "/x/passport-login/login/sms":
+            return httpx.Response(200, json={"code": 0, "data": login_data})
+        raise AssertionError(request.url)
+
+    mock_login = BilibiliLoginService(
+        client=httpx.Client(transport=httpx.MockTransport(login_handler))
+    )
+    client, _ctx, _calls, root = _setup_test_env(tmp_path, login_service=mock_login)
+
+    # 1. 扫码登录：start -> scanned -> confirmed 并自动设为默认账号
+    st = client.post("/api/v1/cookies/login/qrcode/start")
+    assert st.status_code == 200
+    sid = st.json()["session_id"]
+    assert st.json()["qr_url"].startswith("https://passport.bilibili.com/")
+
+    # 非法文件名路径穿越提前拦截（400）
+    bad_poll = client.post(
+        "/api/v1/cookies/login/qrcode/poll",
+        json={"session_id": sid, "filename": "../evil.json"},
+    )
+    assert bad_poll.status_code == 400
+
+    p1 = client.post("/api/v1/cookies/login/qrcode/poll", json={"session_id": sid})
+    assert p1.status_code == 200 and p1.json()["status"] == "scanned"
+
+    p2 = client.post(
+        "/api/v1/cookies/login/qrcode/poll",
+        json={"session_id": sid, "set_as_default": True},
+    )
+    assert p2.status_code == 200
+    body = p2.json()
+    assert body["status"] == "confirmed"
+    assert body["account"]["filename"] == "952700.json"
+    assert body["account"]["is_default"] is True
+    for secret in (
+        "NEVER_LEAK_SESSDATA",
+        "NEVER_LEAK_JCT",
+        "NEVER_LEAK_ACCESS",
+        "NEVER_LEAK_REFRESH",
+    ):
+        assert secret not in p2.text
+    assert (root / "cookies" / "952700.json").is_file()
+
+    # 2. 网页 Cookie 登录（指定自定义文件名，不带 .json 自动补全）
+    wc = client.post(
+        "/api/v1/cookies/login/web-cookies",
+        json={"raw_cookie": "SESSDATA=s1; bili_jct=j1", "filename": "web_acc"},
+    )
+    assert wc.status_code == 200
+    assert wc.json()["filename"] == "web_acc.json"
+    assert "NEVER_LEAK_ACCESS" not in wc.text
+    assert (root / "cookies" / "web_acc.json").is_file()
+
+    # 3. 短信验证码登录
+    sms_send = client.post("/api/v1/cookies/login/sms/send", json={"phone": "13800138000"})
+    assert sms_send.status_code == 200 and sms_send.json()["status"] == "sent"
+    sms_ok = client.post(
+        "/api/v1/cookies/login/sms/verify",
+        json={
+            "session_id": sms_send.json()["session_id"],
+            "code": "654321",
+            "filename": "sms_acc.json",
+        },
+    )
+    assert sms_ok.status_code == 200
+    assert sms_ok.json()["filename"] == "sms_acc.json"
+    assert "NEVER_LEAK_REFRESH" not in sms_ok.text
+    assert (root / "cookies" / "sms_acc.json").is_file()

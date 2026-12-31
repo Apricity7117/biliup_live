@@ -12,12 +12,15 @@ import type {
   FileTaskItem,
   GlobalSettingsResponse,
   LogsResponse,
+  QrLoginPollResponse,
+  QrLoginStartResponse,
   RoomConfig,
   RoomDetailView,
   RuntimeStatus,
   SeasonSectionDetail,
   SeasonSummary,
   SeasonTaskItem,
+  SmsSendResponse,
 } from './types'
 
 export class ApiError extends Error {
@@ -128,6 +131,50 @@ export const api = {
     requestJson<{ ok: boolean; filename: string }>('/api/v1/cookies/refresh', {
       method: 'POST',
       body: JSON.stringify({ cookie }),
+    }),
+  startQrLogin: (signal?: AbortSignal) =>
+    requestJson<QrLoginStartResponse>('/api/v1/cookies/login/qrcode/start', {
+      method: 'POST',
+      signal,
+    }),
+  pollQrLogin: (
+    payload: {
+      session_id: string
+      filename?: string | null
+      set_as_default?: boolean
+    },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<QrLoginPollResponse>('/api/v1/cookies/login/qrcode/poll', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+  loginByWebCookies: (payload: {
+    sessdata?: string | null
+    bili_jct?: string | null
+    raw_cookie?: string | null
+    filename?: string | null
+    set_as_default?: boolean
+  }) =>
+    requestJson<CookieAccountInfo>('/api/v1/cookies/login/web-cookies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendSmsLoginCode: (phone: string, countryCode = 86) =>
+    requestJson<SmsSendResponse>('/api/v1/cookies/login/sms/send', {
+      method: 'POST',
+      body: JSON.stringify({ phone, country_code: countryCode }),
+    }),
+  verifySmsLogin: (payload: {
+    session_id: string
+    code: string
+    filename?: string | null
+    set_as_default?: boolean
+  }) =>
+    requestJson<CookieAccountInfo>('/api/v1/cookies/login/sms/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   listCovers: () => requestJson<CoverItem[]>('/api/v1/covers'),
   uploadCover: (file: File) => {

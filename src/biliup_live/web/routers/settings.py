@@ -12,6 +12,11 @@ from typing import Literal
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 
+from biliup_live.bilibili_login import (
+    BilibiliLoginError,
+    BiliLoginCredential,
+    save_credential_atomic,
+)
 from biliup_live.biliup_client import BiliupCommandError
 from biliup_live.config_store import AppRuntimeSettings
 from biliup_live.web.context import (
@@ -30,7 +35,14 @@ from biliup_live.web.schemas import (
     GlobalSettingsResponse,
     GlobalSettingsUpdateRequest,
     ImportBackupRequest,
+    QrLoginPollRequest,
+    QrLoginPollResponse,
+    QrLoginStartResponse,
     ReadonlyAppPaths,
+    SmsSendRequest,
+    SmsSendResponse,
+    SmsVerifyRequest,
+    WebCookieLoginRequest,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["settings"])
@@ -65,6 +77,89 @@ def _build_settings_response(ctx: WebContext) -> GlobalSettingsResponse:
 
 def _mtime_iso(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat(timespec="seconds")
+
+
+def _normalize_target_cookie_path(cookies_dir: Path, raw_filename: str | None, uid: int) -> Path:
+    """将用户可选凭证名归一化并校验路径安全，留空时默认按 <UID>.json 命名。"""
+    cleaned = (raw_filename or "").strip()
+    if not cleaned:
+        candidate_name = f"{uid}.json"
+    else:
+        candidate_name = cleaned if cleaned.lower().endswith(".json") else f"{cleaned}.json"
+    return ensure_safe_child_path(cookies_dir, candidate_name, SAFE_COOKIE_FILENAME_RE)
+
+
+def _validate_optional_cookie_filename(cookies_dir: Path, raw_filename: str | None) -> None:
+    """在发起外部登录请求前预先校验目标文件名安全性，防止路径穿越。"""
+    cleaned = (raw_filename or "").strip()
+    if not cleaned:
+        return
+    candidate_name = cleaned if cleaned.lower().endswith(".json") else f"{cleaned}.json"
+    ensure_safe_child_path(cookies_dir, candidate_name, SAFE_COOKIE_FILENAME_RE)
+
+
+def _persist_logged_in_credential(
+    ctx: WebContext,
+    credential: BiliLoginCredential,
+    *,
+    filename: str | None = None,
+    set_as_default: bool = False,
+) -> CookieAccountInfo:
+    """原子落盘 B 站登录凭证、按需更新全局默认账号并返回脱敏账号摘要。"""
+    cfg = ctx.get_config()
+    cookies_dir = cfg.effective_cookies_dir.expanduser().resolve()
+    cookies_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        target_path = _normalize_target_cookie_path(cookies_dir, filename, credential.mid)
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    save_credential_atomic(target_path, credential)
+
+    if set_as_default:
+        updated_upload = cfg.upload.model_copy(update={"default_cookie": target_path})
+        ctx.config_store.update_global_settings(upload=updated_upload)
+        cfg = ctx.get_config()
+
+    ctx.invalidate_categories_cache()
+
+    usage_rooms = [
+        f"{room.platform}/{room.alias}"
+        for room in cfg.rooms
+        if cfg.resolve_room(room).cookie.expanduser().resolve() == target_path
+    ]
+    stat = target_path.stat()
+    info = CookieAccountInfo(
+        filename=target_path.name,
+        path=str(target_path),
+        size_bytes=stat.st_size,
+        modified_at=_mtime_iso(target_path),
+        is_default=(target_path == cfg.upload.default_cookie.expanduser().resolve()),
+        used_by_rooms=usage_rooms,
+        auth_checked=True,
+        logged_in=True,
+        status="valid",
+        uid=credential.mid,
+    )
+
+    # 优先尝试调用内置 biliup 校验以补充昵称、等级与过期时间（失败不影响登录成功）
+    biliup = ctx.get_biliup_client(cfg)
+    for offline in (False, True):
+        try:
+            auth = biliup.get_auth_status(target_path, offline=offline)
+            info.logged_in = auth.logged_in
+            info.status = auth.status
+            info.uid = auth.uid or credential.mid
+            info.nickname = auth.nickname
+            info.level = auth.level
+            info.online_verified = auth.online_verified
+            info.expires_at = auth.expires_at
+            info.verify_note = auth.verify_note
+            break
+        except BiliupCommandError as exc:
+            if offline:
+                info.verify_note = f"凭证已保存（离线自检提示: {exc}）"
+    return info
 
 
 @router.get("/settings", response_model=GlobalSettingsResponse)
@@ -296,6 +391,113 @@ def refresh_cookie(payload: CookieActionRequest, request: Request) -> dict[str, 
     except BiliupCommandError as exc:
         raise HTTPException(status_code=502, detail=f"刷新凭证失败: {exc}") from exc
     return {"ok": True, "filename": path.name, "path": str(path), "result": refreshed}
+
+
+@router.post("/cookies/login/qrcode/start", response_model=QrLoginStartResponse)
+def start_qrcode_login(request: Request) -> QrLoginStartResponse:
+    """发起一次 B 站 TV 端扫码登录会话并返回二维码内容链接。"""
+    ctx = _ctx(request)
+    try:
+        started = ctx.login_service.start_qrcode_login()
+    except BilibiliLoginError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return QrLoginStartResponse(
+        session_id=started.session_id,
+        qr_url=started.qr_url,
+        expires_in=started.expires_in,
+    )
+
+
+@router.post("/cookies/login/qrcode/poll", response_model=QrLoginPollResponse)
+def poll_qrcode_login(payload: QrLoginPollRequest, request: Request) -> QrLoginPollResponse:
+    """单次轮询扫码状态，确认后将凭证原子写入 cookies 目录并返回脱敏账号信息。"""
+    ctx = _ctx(request)
+    cfg = ctx.get_config()
+    try:
+        _validate_optional_cookie_filename(cfg.effective_cookies_dir, payload.filename)
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        poll = ctx.login_service.poll_qrcode_login(payload.session_id)
+    except BilibiliLoginError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    account: CookieAccountInfo | None = None
+    if poll.status == "confirmed" and poll.credential is not None:
+        account = _persist_logged_in_credential(
+            ctx,
+            poll.credential,
+            filename=payload.filename,
+            set_as_default=payload.set_as_default,
+        )
+    return QrLoginPollResponse(status=poll.status, message=poll.message, account=account)
+
+
+@router.post("/cookies/login/web-cookies", response_model=CookieAccountInfo)
+def login_by_web_cookies(payload: WebCookieLoginRequest, request: Request) -> CookieAccountInfo:
+    """通过网页版 B 站 Cookie 自动确认二维码换取可刷新的完整 BiliTV 凭证。"""
+    ctx = _ctx(request)
+    cfg = ctx.get_config()
+    try:
+        _validate_optional_cookie_filename(cfg.effective_cookies_dir, payload.filename)
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        credential = ctx.login_service.login_with_web_cookies(
+            sessdata=payload.sessdata,
+            bili_jct=payload.bili_jct,
+            raw_cookie=payload.raw_cookie,
+        )
+    except BilibiliLoginError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return _persist_logged_in_credential(
+        ctx,
+        credential,
+        filename=payload.filename,
+        set_as_default=payload.set_as_default,
+    )
+
+
+@router.post("/cookies/login/sms/send", response_model=SmsSendResponse)
+def send_sms_login_code(payload: SmsSendRequest, request: Request) -> SmsSendResponse:
+    """发送 B 站登录短信验证码。"""
+    ctx = _ctx(request)
+    try:
+        result = ctx.login_service.send_sms_code(payload.phone, payload.country_code)
+    except BilibiliLoginError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return SmsSendResponse(
+        status=result.status,
+        message=result.message,
+        session_id=result.session_id,
+        recaptcha_url=result.recaptcha_url,
+    )
+
+
+@router.post("/cookies/login/sms/verify", response_model=CookieAccountInfo)
+def verify_sms_login(payload: SmsVerifyRequest, request: Request) -> CookieAccountInfo:
+    """提交短信验证码完成登录并原子保存凭证。"""
+    ctx = _ctx(request)
+    cfg = ctx.get_config()
+    try:
+        _validate_optional_cookie_filename(cfg.effective_cookies_dir, payload.filename)
+    except UnsafePathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        credential = ctx.login_service.verify_sms_login(payload.session_id, payload.code)
+    except BilibiliLoginError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return _persist_logged_in_credential(
+        ctx,
+        credential,
+        filename=payload.filename,
+        set_as_default=payload.set_as_default,
+    )
 
 
 @router.get("/covers", response_model=list[CoverItem])

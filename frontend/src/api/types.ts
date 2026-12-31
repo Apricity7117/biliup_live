@@ -189,6 +189,27 @@ export interface CookieAccountInfo {
   error: string | null
 }
 
+export interface QrLoginStartResponse {
+  session_id: string
+  qr_url: string
+  expires_in: number
+}
+
+export type QrLoginPollStatus = 'pending' | 'scanned' | 'confirmed' | 'expired'
+
+export interface QrLoginPollResponse {
+  status: QrLoginPollStatus
+  message: string
+  account: CookieAccountInfo | null
+}
+
+export interface SmsSendResponse {
+  status: 'sent' | 'recaptcha_required'
+  message: string
+  session_id: string | null
+  recaptcha_url: string | null
+}
+
 export interface CoverItem {
   filename: string
   path: string
